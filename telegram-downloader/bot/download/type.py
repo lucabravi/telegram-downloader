@@ -16,6 +16,11 @@ class Download:
     animeunity_host: str | None = None
     animeunity_episode_id: int | None = None
     animeunity_episode_number: str | None = None
+    streamingcommunity_title_url: str | None = None
+    streamingcommunity_title_id: int | None = None
+    streamingcommunity_episode_id: int | None = None
+    streamingcommunity_season_number: int | None = None
+    streamingcommunity_episode_number: str | None = None
     progress_message: Message | None = None
     progress_message_future: asyncio.Future | None = None
     started: float = 0

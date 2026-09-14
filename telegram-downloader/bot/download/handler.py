@@ -28,9 +28,16 @@ from .animeunity import (
     resolve_animeunity_downloads,
     split_series_and_trailing_season,
 )
+from .streamingcommunity import (
+    STREAMINGCOMMUNITY_URL_PATTERN,
+    StreamingCommunityError,
+    extract_streamingcommunity_url,
+    resolve_streamingcommunity_downloads,
+)
 
 
 ANIMEUNITY_URL_FILTER = ANIMEUNITY_URL_PATTERN
+STREAMINGCOMMUNITY_URL_FILTER = STREAMINGCOMMUNITY_URL_PATTERN
 _DOWNLOAD_ID_SEQ = count(start=int(time() * 1_000_000))
 
 
@@ -96,6 +103,32 @@ def _season_folder_name(season_number: int | None) -> str:
     if season_number is None or season_number <= 0:
         return "Season 01"
     return f"Season {season_number:02d}"
+
+
+def _streamingcommunity_season_folder_name(season_number: int) -> str:
+    return f"Season {max(0, int(season_number)):02d}"
+
+
+def _streamingcommunity_episode_label(episode_number: str) -> str:
+    try:
+        numeric = float(episode_number)
+        if numeric.is_integer():
+            return f"{int(numeric):02d}"
+    except (TypeError, ValueError):
+        pass
+    return str(episode_number).strip()
+
+
+def _streamingcommunity_filename(
+    series_name: str,
+    season_number: int,
+    episode_number: str,
+) -> str:
+    return (
+        f"{series_name} S{int(season_number):02d}E"
+        f"{_streamingcommunity_episode_label(episode_number)} "
+        "[StreamingCommunity].mp4"
+    )
 
 
 async def _enqueue_direct_url_download(
@@ -268,6 +301,106 @@ async def add_animeunity_url(_, msg: Message, chat: Chat):
         Episodi di __{series_name or anime_name}__ aggiunti in coda.
         Range episodi: __{episode_range}__
         Stagioni: __{', '.join(sorted({os.path.basename(p) for p in created_seasons})) or 'Season 01'}__
+        Destinazione: __{series_path}__
+        Episodi in coda: __{queued}__
+        File gia presenti saltati: __{skipped_existing}__
+    """)
+    await enqueue_message(msg.reply, text=summary, quote=True, parse_mode=ParseMode.MARKDOWN)
+
+
+async def add_streamingcommunity_url(_, msg: Message, chat: Chat):
+    streaming_url = extract_streamingcommunity_url(msg.text or "")
+    if not streaming_url:
+        return
+
+    vfs = VirtualFileSystem()
+    path = await _resolve_base_path(vfs, msg, chat, enforce_root_restriction=False)
+    if path is None:
+        return
+
+    try:
+        series_name, episodes = await asyncio.to_thread(
+            resolve_streamingcommunity_downloads,
+            streaming_url,
+        )
+    except StreamingCommunityError as exc:
+        await enqueue_message(msg.reply, text=f"StreamingCommunity error: {exc}", quote=True)
+        return
+    except Exception as exc:
+        logging.exception("add_streamingcommunity_url | %s", exc)
+        await enqueue_message(msg.reply, text=f"Unexpected error: {exc}", quote=True)
+        return
+
+    folder_name = vfs.cleanup_path_name(series_name) or "streamingcommunity"
+    ok, info = vfs.mkdir(folder_name)
+    if not ok:
+        text = dedent(f"""
+            {info}
+            {vfs.get_current_dir_info()}
+        """)
+        await enqueue_message(msg.reply, text=text, quote=True)
+        return
+
+    series_path = os.path.normpath(os.path.join(path, info))
+    os.makedirs(vfs.relative_to_absolute_path(series_path), exist_ok=True)
+    seen_names_by_season: dict[str, set[str]] = {}
+    created_seasons: set[str] = set()
+    queued = 0
+    skipped_existing = 0
+    queued_episodes: list[tuple[int, str]] = []
+
+    for episode in episodes:
+        season_folder = _streamingcommunity_season_folder_name(episode.season_number)
+        season_path = os.path.normpath(os.path.join(series_path, season_folder))
+        if season_path not in created_seasons:
+            os.makedirs(vfs.relative_to_absolute_path(season_path), exist_ok=True)
+            created_seasons.add(season_path)
+
+        filename = vfs.cleanup_path_name(_streamingcommunity_filename(
+            series_name,
+            episode.season_number,
+            episode.episode_number,
+        ))
+        season_seen_names = seen_names_by_season.setdefault(season_path, set())
+        filename = _build_unique_filename(filename, season_seen_names)
+        filepath = os.path.normpath(os.path.join(season_path, filename))
+        if isfile(vfs.relative_to_absolute_path(filepath)):
+            skipped_existing += 1
+            continue
+
+        await enqueue_download(Download(
+            id=_next_download_id(),
+            filename=filename,
+            filepath=filepath,
+            from_message=msg,
+            added=time(),
+            source="streamingcommunity",
+            source_url=None,
+            streamingcommunity_title_url=episode.title_url,
+            streamingcommunity_title_id=episode.title_id,
+            streamingcommunity_episode_id=episode.episode_id,
+            streamingcommunity_season_number=episode.season_number,
+            streamingcommunity_episode_number=episode.episode_number,
+            multipart_enabled=False,
+        ))
+        queued += 1
+        queued_episodes.append((episode.season_number, episode.episode_number))
+
+    if queued_episodes:
+        first_season, first_episode = queued_episodes[0]
+        last_season, last_episode = queued_episodes[-1]
+        episode_range = (
+            f"S{first_season:02d}E{_streamingcommunity_episode_label(first_episode)}"
+            f" - S{last_season:02d}E{_streamingcommunity_episode_label(last_episode)}"
+        )
+    else:
+        episode_range = "-"
+
+    season_summary = ", ".join(sorted(os.path.basename(p) for p in created_seasons)) or "-"
+    summary = dedent(f"""
+        Episodi di __{series_name}__ aggiunti in coda.
+        Range episodi: __{episode_range}__
+        Stagioni: __{season_summary}__
         Destinazione: __{series_path}__
         Episodi in coda: __{queued}__
         File gia presenti saltati: __{skipped_existing}__

@@ -59,3 +59,12 @@ def test_build_unique_filename_appends_incrementing_suffix():
     assert first == "Episode 01.mkv"
     assert second == "Episode 01_2.mkv"
     assert third == "Episode 01_3.mkv"
+
+
+def test_streamingcommunity_filenames_preserve_specials_as_season_zero():
+    handler = load_bot_modules("download.handler")["download.handler"]
+
+    assert handler._streamingcommunity_season_folder_name(0) == "Season 00"
+    assert handler._streamingcommunity_filename("Rick and Morty", 2, "1") == (
+        "Rick and Morty S02E01 [StreamingCommunity].mp4"
+    )

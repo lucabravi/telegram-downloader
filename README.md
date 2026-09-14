@@ -53,6 +53,8 @@ volume when using Docker.
 - Each download updates a single “origin” message on start/finish.
 - A single status message per chat summarizes all active downloads.
 - AnimeUnity series URLs are supported: send an AnimeUnity `/anime/<id>-<slug>` URL to queue episode downloads into automatic `Anime/Season XX` subfolders.
+- StreamingCommunity title and watch URLs are supported: send a `/it/titles/...` or `/it/watch/<id>` URL to queue all available seasons into `Season XX` subfolders.
+- The Docker image includes FFmpeg for StreamingCommunity HLS downloads.
 
 ## Rate limiting
 

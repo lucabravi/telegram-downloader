@@ -78,6 +78,10 @@ app.add_handler(MessageHandler(
     check_admins(download.handler.add_animeunity_url),
     text & filters.regex(download.handler.ANIMEUNITY_URL_FILTER),
 ))
+app.add_handler(MessageHandler(
+    check_admins(download.handler.add_streamingcommunity_url),
+    text & filters.regex(download.handler.STREAMINGCOMMUNITY_URL_FILTER),
+))
 # endregion GET URL
 
 

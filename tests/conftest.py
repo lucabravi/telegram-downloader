@@ -167,9 +167,15 @@ def _load_module(full_name: str, path: Path):
 
 
 def load_download_modules():
-    modules = load_bot_modules("download.animeunity", "download.type", "download.manager")
+    modules = load_bot_modules(
+        "download.animeunity",
+        "download.streamingcommunity",
+        "download.type",
+        "download.manager",
+    )
     return {
         "animeunity": modules["download.animeunity"],
+        "streamingcommunity": modules["download.streamingcommunity"],
         "type": modules["download.type"],
         "manager": modules["download.manager"],
     }
@@ -185,12 +191,16 @@ def load_bot_modules(*module_names):
         "manage_path": BOT_ROOT / "manage_path.py",
         "commands": BOT_ROOT / "commands.py",
         "download.animeunity": BOT_ROOT / "download" / "animeunity.py",
+        "download.streamingcommunity": BOT_ROOT / "download" / "streamingcommunity.py",
+        "download.hls": BOT_ROOT / "download" / "hls.py",
         "download.type": BOT_ROOT / "download" / "type.py",
         "download.manager": BOT_ROOT / "download" / "manager.py",
         "download.handler": BOT_ROOT / "download" / "handler.py",
     }
     load_order = [
         "manage_path",
+        "download.streamingcommunity",
+        "download.hls",
         "download.animeunity",
         "download.type",
         "download.manager",

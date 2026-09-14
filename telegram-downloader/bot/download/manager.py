@@ -20,6 +20,8 @@ from .. import app
 from ..rate_limiter import catch_rate_limit, enqueue_message, last_sent_message_id
 from ..util import human_readable
 from .animeunity import AnimeUnityError, refresh_animeunity_download_url
+from .hls import HlsDownloadResult, download_hls
+from .streamingcommunity import StreamingCommunityError, resolve_streamingcommunity_episode
 from .type import Download
 from ..manage_path import VirtualFileSystem, BASE_FOLDER
 import asyncio
@@ -43,6 +45,7 @@ DIRECT_DOWNLOAD_MAX_PARTS = 4
 DIRECT_DOWNLOAD_RETRY_DELAY = 5
 DIRECT_DOWNLOAD_RETRY_WARNING_THRESHOLD = 10
 DIRECT_DOWNLOAD_URL_REFRESH_MARGIN = 60
+STREAMINGCOMMUNITY_MAX_ATTEMPTS = 3
 RETRYABLE_DIRECT_HTTP_STATUS_CODES = {408, 425, 429}
 TELEGRAM_OUTPUT_WAIT_TIMEOUT = 3.0
 TELEGRAM_OUTPUT_WAIT_INTERVAL = 0.1
@@ -664,6 +667,85 @@ async def _run_direct_download_with_retries(download: Download, file_path: str) 
             return DirectDownloadResult(status="stopped")
 
 
+async def _run_streamingcommunity_download_with_retries(
+    download: Download,
+    file_path: str,
+) -> HlsDownloadResult:
+    """Resolve and download a fresh HLS URL for each bounded attempt."""
+    required = (
+        download.streamingcommunity_title_url,
+        download.streamingcommunity_title_id,
+        download.streamingcommunity_episode_id,
+    )
+    if any(value is None for value in required):
+        return HlsDownloadResult(
+            status="error",
+            error="metadati StreamingCommunity mancanti nella coda",
+        )
+
+    last_result = HlsDownloadResult(status="error", error="errore StreamingCommunity sconosciuto")
+    for attempt in range(1, STREAMINGCOMMUNITY_MAX_ATTEMPTS + 1):
+        if download.id in stop:
+            return HlsDownloadResult(status="stopped")
+
+        download.retrying = False
+        download.next_retry_at = 0
+        if attempt > 1:
+            download.started = time()
+            download.last_call = 0
+            download.last_update = 0
+            download.last_received = 0
+            download.last_total = 0
+            download.size = 0
+            download.last_speed = 0
+            download.last_avg_speed = 0
+            download.last_percent = 0
+
+        try:
+            stream = await asyncio.to_thread(
+                resolve_streamingcommunity_episode,
+                download.streamingcommunity_title_url,
+                download.streamingcommunity_title_id,
+                download.streamingcommunity_episode_id,
+            )
+            download.source_url = stream.playlist_url
+            last_result = await asyncio.to_thread(
+                download_hls,
+                stream.playlist_url,
+                file_path,
+                stream.referer,
+                download,
+                lambda: download.id in stop,
+            )
+        except StreamingCommunityError as exc:
+            last_result = HlsDownloadResult(status="error", error=str(exc))
+        except Exception as exc:
+            logging.exception(
+                "Unexpected StreamingCommunity error for id=%s", download.id
+            )
+            last_result = HlsDownloadResult(status="error", error=str(exc))
+
+        if last_result.status != "error":
+            return last_result
+
+        download.last_error = last_result.error
+        if attempt >= STREAMINGCOMMUNITY_MAX_ATTEMPTS:
+            return last_result
+
+        download.retry_attempts += 1
+        logging.warning(
+            "StreamingCommunity retry id=%s attempt=%s/%s: %s",
+            download.id,
+            attempt,
+            STREAMINGCOMMUNITY_MAX_ATTEMPTS,
+            _short_error(last_result.error),
+        )
+        if not await _wait_for_retry_or_stop(download, DIRECT_DOWNLOAD_RETRY_DELAY):
+            return HlsDownloadResult(status="stopped")
+
+    return last_result
+
+
 async def run():
     global running
     logging.info('Starting download manager...')
@@ -758,6 +840,63 @@ async def download_file(download: Download):
         reply_markup=_build_stop_keyboard(download.id)
     )
     download.started = time()
+    if download.source == 'streamingcommunity':
+        result = await _run_streamingcommunity_download_with_retries(download, file_path)
+        running -= 1
+
+        if result.status == "completed":
+            download.retrying = False
+            download.next_retry_at = 0
+            elapsed = max(download.last_call - download.started, 1e-6)
+            speed = human_readable(download.last_received / elapsed)
+            text = f"""
+                File downloaded:
+                __{download.filepath}__
+
+                Started at __{ctime(download.started)}__
+                Finished at __{ctime(download.last_call)}__
+                Average download speed: __{speed}/s__
+            """
+            logging.info(text)
+            await _finalize_download(download, text, outcome="completed")
+            logging.info(
+                f"Completed StreamingCommunity download id={download.id} ({download.filepath})"
+            )
+            return
+
+        if result.status == "stopped":
+            if download.id in stop:
+                stop.remove(download.id)
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+            download.retrying = False
+            download.next_retry_at = 0
+            text = f"Download of __{download.filepath}__ stopped!"
+            logging.info(text)
+            await _finalize_download(download, text, outcome="stopped")
+            logging.info(
+                f"Stopped StreamingCommunity download id={download.id} ({download.filepath})"
+            )
+            return
+
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+        download.retrying = False
+        download.next_retry_at = 0
+        text = f"""
+            Download failed:
+            __{download.filepath}__
+
+            Error: {result.error or 'unknown error'}
+        """
+        logging.error(dedent(text))
+        await _finalize_download(download, text, outcome="failed")
+        return
+
     if download.source == 'direct_url':
         result = await _run_direct_download_with_retries(download, file_path)
         running -= 1
