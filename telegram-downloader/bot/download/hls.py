@@ -65,6 +65,8 @@ def build_ffmpeg_command(
         "-progress",
         "pipe:1",
         "-nostats",
+        "-f",
+        "mp4",
         _partial_path(output_path),
     ]
 

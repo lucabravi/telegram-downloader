@@ -33,6 +33,7 @@ def test_build_ffmpeg_command_uses_hls_input_and_atomic_partial_output():
     assert command[command.index("-i") + 1].startswith("https://vixcloud.co/playlist/123")
     assert command[command.index("-map") + 1] == "0:v:0"
     assert "0:a:0?" in command
+    assert command[command.index("-f") + 1] == "mp4"
     assert command[-1] == "/data/Rick/Season 01/Rick S01E01.mp4.streamingcommunity.part"
     assert "-progress" in command
     assert "pipe:1" in command
