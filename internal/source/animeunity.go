@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html"
 	"log"
 	"net/url"
 	"path"
@@ -17,22 +16,19 @@ import (
 )
 
 var (
-	animeUnityURL   = regexp.MustCompile(`(?i)https?://(?:www\.)?animeunity\.[^/\s]+/anime/\d+-[^\s/?#]+`)
-	animeUnityPath  = regexp.MustCompile(`^/anime/(\d+-[^/?#]+)`)
-	downloadURL     = regexp.MustCompile(`(?i)window\.downloadUrl\s*=\s*['"](https?://[^'"]+)['"]`)
-	titleTag        = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	ogTitle         = regexp.MustCompile(`(?i)<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']`)
-	fileSeason      = regexp.MustCompile(`(?i)\bS0*(\d{1,2})E\d{1,4}\b`)
-	titleSeason     = regexp.MustCompile(`(?i)(?:season|stagione)\s*0*(\d{1,2})`)
-	trailingSeason  = regexp.MustCompile(`(?i)^(.*?)(?:\s+|[-:|~]\s*)(?:season|stagione)\s*0*(\d{1,2})\s*$`)
-	whitespace      = regexp.MustCompile(`\s+`)
-	errNoEpisodes   = errors.New("nessun episodio trovato")
-	animeUnityBatch = 120
+	animeUnityURL  = regexp.MustCompile(`(?i)https?://(?:www\.)?animeunity\.[^/\s]+/anime/\d+-[^\s/?#]+(?:/\d+)?`)
+	animeUnityPath = regexp.MustCompile(`^/anime/(\d+)-([^/?#]+)(?:/(\d+))?`)
+	downloadURL    = regexp.MustCompile(`(?i)window\.downloadUrl\s*=\s*['"](https?://[^'"]+)['"]`)
+	fileSeason     = regexp.MustCompile(`(?i)\bS0*(\d{1,2})E\d{1,4}\b`)
+	titleSeason    = regexp.MustCompile(`(?i)(?:season|stagione)\s*0*(\d{1,2})`)
+	trailingSeason = regexp.MustCompile(`(?i)^(.*?)(?:\s+|[-:|~]\s*)(?:season|stagione)\s*0*(\d{1,2})\s*$`)
+	whitespace     = regexp.MustCompile(`\s+`)
+	errNoEpisodes  = errors.New("nessun episodio trovato")
 )
 
 // Episode è un episodio da scaricare da AnimeUnity.
 type Episode struct {
-	ID       int64
+	ID       int64 // del video: ogni lingua di un episodio ne ha uno
 	Number   string
 	Filename string
 	URL      string
@@ -44,41 +40,35 @@ func FindAnimeUnity(text string) string {
 	return strings.TrimRight(animeUnityURL.FindString(text), ").,;")
 }
 
-// AnimeUnity restituisce il nome della serie, senza la stagione, e i suoi episodi.
+// AnimeUnity restituisce il nome della serie, senza la stagione, e i suoi episodi. La lingua è
+// quella del video indicato nell'indirizzo, altrimenti quella proposta dal sito.
 func AnimeUnity(ctx context.Context, pageURL string) (string, []Episode, error) {
 	site, err := parseAnimeUnity(pageURL)
 	if err != nil {
 		return "", nil, err
 	}
 	c := newClient()
-	page, err := c.text(ctx, site.page, "")
-	if err != nil {
-		log.Printf("AnimeUnity: titolo della pagina non letto: %v", err)
-	}
-	info, err := site.info(ctx, c)
+	page, err := site.read(ctx, c, site.video)
 	if err != nil {
 		return "", nil, err
 	}
-	name := firstOf(animeUnityTitle(page), info.Title, info.TitleEng)
-	if name == "" {
-		_, slug, _ := strings.Cut(site.slug, "-")
-		name = strings.ReplaceAll(slug, "-", " ")
-	}
+	name := firstOf(page.Anime.Title, strings.ReplaceAll(site.slug, "-", " "))
 	series, season := SplitSeason(name)
 	if season == 0 {
 		season = seasonOf(name)
 	}
-	infos, err := site.episodes(ctx, c, info)
+	infos, err := site.episodes(ctx, c)
 	if err != nil {
 		return "", nil, err
 	}
 	var episodes []Episode
 	for _, raw := range infos {
-		if raw.ID.int() == 0 {
+		video := raw.video(page.Video.Language)
+		if video == 0 {
 			continue
 		}
 		number := firstOf(string(raw.Number), "?")
-		address, err := site.download(ctx, c, raw)
+		address, err := site.download(ctx, c, video)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", nil, ctx.Err()
@@ -86,12 +76,12 @@ func AnimeUnity(ctx context.Context, pageURL string) (string, []Episode, error) 
 			log.Printf("AnimeUnity: episodio %s saltato: %v", number, err)
 			continue
 		}
-		candidate := firstOf(raw.FileName, raw.Link, "episode-"+number+".mp4")
-		found := seasonOf(candidate)
+		filename := animeUnityFilename(address, number)
+		found := seasonOf(filename)
 		if found == 0 {
 			found = season
 		}
-		episodes = append(episodes, Episode{raw.ID.int(), number, animeUnityFilename(address, candidate, number), address, found})
+		episodes = append(episodes, Episode{video, number, filename, address, found})
 	}
 	if len(episodes) == 0 {
 		return "", nil, errors.New("nessun episodio ha un collegamento diretto")
@@ -99,45 +89,46 @@ func AnimeUnity(ctx context.Context, pageURL string) (string, []Episode, error) 
 	return series, episodes, nil
 }
 
-// RefreshAnimeUnity ricava un nuovo indirizzo per un episodio: quelli diretti scadono.
-func RefreshAnimeUnity(ctx context.Context, pageURL string, id int64, number string) (string, int64, error) {
+// RefreshAnimeUnity ricava un nuovo indirizzo per un video: quelli diretti scadono.
+func RefreshAnimeUnity(ctx context.Context, pageURL string, video int64) (string, error) {
 	site, err := parseAnimeUnity(pageURL)
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
-	c := newClient()
-	info, err := site.info(ctx, c)
-	if err != nil {
-		return "", 0, err
-	}
-	infos, err := site.episodes(ctx, c, info)
-	if err != nil {
-		return "", 0, err
-	}
-	index := slices.IndexFunc(infos, func(e animeUnityEpisode) bool { return id != 0 && e.ID.int() == id })
-	if index < 0 && number != "" {
-		index = slices.IndexFunc(infos, func(e animeUnityEpisode) bool { return sameNumber(string(e.Number), number) })
-	}
-	if index < 0 {
-		return "", 0, fmt.Errorf("episodio %s non più presente", number)
-	}
-	address, err := site.download(ctx, c, infos[index])
-	return address, infos[index].ID.int(), err
+	return site.download(ctx, newClient(), video)
 }
 
-type animeUnitySite struct{ base, slug, page string }
+type animeUnitySite struct {
+	base, id, slug string
+	video          int64
+}
 
-type animeUnityInfo struct {
-	Title    string   `json:"title"`
-	TitleEng string   `json:"title_eng"`
-	Count    flexible `json:"episodes_count"`
+type animeUnityPage struct {
+	Anime struct {
+		Title string `json:"title"`
+	} `json:"anime"`
+	Video struct {
+		Language string `json:"language"`
+	} `json:"video"`
+	EmbedURL string `json:"embedUrl"`
 }
 
 type animeUnityEpisode struct {
-	ID       flexible `json:"id"`
-	Number   flexible `json:"number"`
-	FileName string   `json:"file_name"`
-	Link     string   `json:"link"`
+	Number flexible `json:"number"`
+	Videos []struct {
+		ID       flexible `json:"id"`
+		Language string   `json:"language"`
+		Hidden   bool     `json:"is_hidden"`
+	} `json:"videos"`
+}
+
+func (e animeUnityEpisode) video(language string) int64 {
+	for _, video := range e.Videos {
+		if !video.Hidden && (language == "" || video.Language == language) {
+			return video.ID.int()
+		}
+	}
+	return 0
 }
 
 func parseAnimeUnity(raw string) (animeUnitySite, error) {
@@ -149,30 +140,39 @@ func parseAnimeUnity(raw string) (animeUnitySite, error) {
 	if match == nil {
 		return animeUnitySite{}, errors.New("atteso un indirizzo /anime/<id>-<nome>")
 	}
-	base := "https://" + address.Host
-	return animeUnitySite{base, match[1], base + "/anime/" + match[1]}, nil
+	return animeUnitySite{"https://" + address.Host, match[1], match[2], flexible(match[3]).int()}, nil
 }
 
-func (s animeUnitySite) info(ctx context.Context, c client) (info animeUnityInfo, err error) {
-	err = c.json(ctx, s.base+"/info_api/"+s.slug, &info)
-	return
-}
-
-func (s animeUnitySite) episodes(ctx context.Context, c client, info animeUnityInfo) ([]animeUnityEpisode, error) {
-	count := int(info.Count.int())
-	if count <= 0 {
-		return nil, errNoEpisodes
+// read legge la pagina della serie, aperta su un video se è indicato.
+func (s animeUnitySite) read(ctx context.Context, c client, video int64) (page animeUnityPage, err error) {
+	address := s.base + "/anime/" + s.id + "-" + s.slug
+	if video != 0 {
+		address += fmt.Sprintf("/%d", video)
 	}
+	text, err := c.text(ctx, address, s.base+"/")
+	if err != nil {
+		return page, err
+	}
+	return page, parseInertia(text, &page)
+}
+
+func (s animeUnitySite) episodes(ctx context.Context, c client) ([]animeUnityEpisode, error) {
 	var all []animeUnityEpisode
-	for start := 0; start <= count; start += animeUnityBatch {
+	for start, total := 1, 1; start <= total; {
 		var batch struct {
 			Episodes []animeUnityEpisode `json:"episodes"`
+			Total    int                 `json:"total"`
+			Size     int                 `json:"tab_size"`
 		}
-		address := fmt.Sprintf("%s/info_api/%s/0?start_range=%d&end_range=%d", s.base, s.slug, start, min(start+animeUnityBatch-1, count+1))
-		if err := c.json(ctx, address, &batch); err != nil {
+		if err := c.json(ctx, fmt.Sprintf("%s/api/anime/%s/episodes?start=%d", s.base, s.id, start), &batch); err != nil {
 			return nil, err
 		}
+		if len(batch.Episodes) == 0 {
+			break
+		}
 		all = append(all, batch.Episodes...)
+		total = batch.Total
+		start += max(batch.Size, len(batch.Episodes))
 	}
 	if len(all) == 0 {
 		return nil, errNoEpisodes
@@ -181,55 +181,30 @@ func (s animeUnitySite) episodes(ctx context.Context, c client, info animeUnityI
 	return all, nil
 }
 
-func (s animeUnitySite) download(ctx context.Context, c client, episode animeUnityEpisode) (string, error) {
-	embed, err := c.text(ctx, s.base+"/embed-url/"+string(episode.ID), "")
+func (s animeUnitySite) download(ctx context.Context, c client, video int64) (string, error) {
+	page, err := s.read(ctx, c, video)
 	if err != nil {
 		return "", err
 	}
-	embed = strings.TrimSpace(embed)
-	if strings.HasPrefix(embed, "//") {
-		embed = "https:" + embed
+	if page.EmbedURL == "" {
+		return "", errors.New("lettore non trovato")
 	}
-	if strings.HasPrefix(strings.ToLower(embed), "http") {
-		if page, err := c.text(ctx, embed, ""); err == nil {
-			if match := downloadURL.FindStringSubmatch(page); match != nil {
-				return match[1], nil
-			}
-		}
+	player, err := c.text(ctx, page.EmbedURL, s.base+"/")
+	if err != nil {
+		return "", err
 	}
-	if strings.HasPrefix(strings.ToLower(episode.Link), "http") {
-		return episode.Link, nil
+	match := downloadURL.FindStringSubmatch(player)
+	if match == nil {
+		return "", errors.New("collegamento diretto non trovato")
 	}
-	return "", errors.New("collegamento diretto non trovato")
+	return match[1], nil
 }
 
-func animeUnityTitle(page string) string {
-	if match := titleTag.FindStringSubmatch(page); match != nil {
-		title := strings.TrimSpace(html.UnescapeString(whitespace.ReplaceAllString(match[1], " ")))
-		if _, after, ok := strings.Cut(title, "AnimeUnity ~"); ok {
-			title, _, _ = strings.Cut(after, "Streaming")
-			title = strings.Trim(title, " ~-|")
-		} else {
-			title = strings.Trim(strings.NewReplacer("AnimeUnity", "", "~", "").Replace(title), " -|")
-		}
-		if title != "" {
-			return title
-		}
-	}
-	if match := ogTitle.FindStringSubmatch(page); match != nil {
-		return strings.TrimSpace(html.UnescapeString(match[1]))
-	}
-	return ""
-}
-
-// animeUnityFilename usa il nome indicato nell'indirizzo, altrimenti quello del sito.
-func animeUnityFilename(address, candidate, number string) string {
+// animeUnityFilename è il nome indicato nell'indirizzo, con l'origine.
+func animeUnityFilename(address, number string) string {
 	name := ""
 	if parsed, err := url.Parse(address); err == nil {
 		name = parsed.Query().Get("filename")
-	}
-	if name == "" && strings.Contains(candidate, ".") {
-		name = candidate
 	}
 	name = firstOf(folders.Clean(firstOf(name, "episode-"+number+".mp4")), "episode.mp4")
 	const tag = "[AnimeUnity]"

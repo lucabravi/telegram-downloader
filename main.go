@@ -134,12 +134,12 @@ const urlMargin = time.Minute
 // prepareAnimeUnity scarica da un collegamento diretto, rinnovandolo quando scade.
 func prepareAnimeUnity(d store.Download, part string) queue.Attempt {
 	direct := &fetch.Direct{Path: part}
-	address, episode, stale := d.Payload.URL, d.Payload.EpisodeID, false
+	address, stale := d.Payload.URL, false
 	return func(ctx context.Context, progress *fetch.Progress) error {
 		if stale || source.ExpiresBefore(address, time.Now().Add(urlMargin)) {
-			fresh, id, err := source.RefreshAnimeUnity(ctx, d.Payload.PageURL, episode, d.Payload.EpisodeNumber)
+			fresh, err := source.RefreshAnimeUnity(ctx, d.Payload.PageURL, d.Payload.EpisodeID)
 			if err == nil {
-				address, episode = fresh, id
+				address = fresh
 			} else if ctx.Err() != nil {
 				return ctx.Err()
 			} else {

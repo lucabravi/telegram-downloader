@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lucabravi/telegram-downloader/internal/source"
@@ -61,6 +62,7 @@ type Direct struct {
 	total     int64
 	validator string
 	segments  []segment
+	stale     atomic.Bool
 }
 
 // Run scarica address in Path.
@@ -81,7 +83,7 @@ func (d *Direct) Run(ctx context.Context, address string, multipart bool, progre
 	if validator == "" || strings.HasPrefix(validator, "W/") {
 		validator = response.Header.Get("Last-Modified")
 	}
-	if len(d.segments) == 0 || validator == "" || validator != d.validator || total != d.total {
+	if d.stale.Swap(false) || len(d.segments) == 0 || validator == "" || validator != d.validator || total != d.total {
 		d.total, d.validator, d.segments = total, validator, split(total, multipart)
 	}
 	progress.SetTotal(total)
@@ -135,30 +137,64 @@ func (d *Direct) stream(response *http.Response, progress *Progress) error {
 func (d *Direct) fill(ctx context.Context, address string, file *os.File, progress *Progress) error {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	var group sync.WaitGroup
+	waiting := make(chan *segment, len(d.segments))
 	for i := range d.segments {
-		part := &d.segments[i]
-		if part.next >= part.end {
-			continue
+		if d.segments[i].next < d.segments[i].end {
+			waiting <- &d.segments[i]
 		}
+	}
+	workers := len(waiting)
+	var active atomic.Int32
+	active.Store(int32(workers))
+	var group sync.WaitGroup
+	for range workers {
 		group.Go(func() {
-			response, cancel, err := d.get(ctx, address, fmt.Sprintf("bytes=%d-%d", part.next, part.end-1))
-			if err == nil {
-				defer func() { cancel(); response.Body.Close() }()
-				if total, rangeErr := rangeTotal(response.Header.Get("Content-Range")); response.StatusCode != http.StatusPartialContent || rangeErr != nil || total != d.total {
-					err = errors.New("il server non rispetta le richieste parziali")
-					d.validator = "" // al prossimo tentativo si riparte da capo
-				} else {
-					err = d.copy(response.Body, file, part, progress)
+			for {
+				select {
+				case part := <-waiting:
+					err := d.part(ctx, address, file, part, progress)
+					if err == nil {
+						continue
+					}
+					// Troppe connessioni: la parte passa a chi è ancora collegato.
+					if busy(err) && active.Add(-1) > 0 {
+						waiting <- part
+						return
+					}
+					stop(err)
+					return
+				default:
+					return
 				}
-			}
-			if err != nil {
-				stop(err)
 			}
 		})
 	}
 	group.Wait()
-	return context.Cause(ctx)
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if d.missing() > 0 {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func (d *Direct) part(ctx context.Context, address string, file *os.File, part *segment, progress *Progress) error {
+	response, cancel, err := d.get(ctx, address, fmt.Sprintf("bytes=%d-%d", part.next, part.end-1))
+	if err != nil {
+		return err
+	}
+	defer func() { cancel(); response.Body.Close() }()
+	if total, err := rangeTotal(response.Header.Get("Content-Range")); response.StatusCode != http.StatusPartialContent || err != nil || total != d.total {
+		d.stale.Store(true) // al prossimo tentativo si riparte da capo
+		return errors.New("il server non rispetta le richieste parziali")
+	}
+	return d.copy(response.Body, file, part, progress)
+}
+
+func busy(err error) bool {
+	var status StatusError
+	return errors.As(err, &status) && (status.Code == http.StatusServiceUnavailable || status.Code == http.StatusTooManyRequests)
 }
 
 func (d *Direct) copy(body io.Reader, file *os.File, part *segment, progress *Progress) error {

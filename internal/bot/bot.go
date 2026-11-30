@@ -232,7 +232,7 @@ const help = `<b>Comandi</b>
 /autoname · rinomina i file in SxxEyyy
 /multipart · scarica i collegamenti diretti in più parti
 
-Invia un file, oppure un indirizzo di AnimeUnity (/anime/…) o StreamingCommunity (/titles/… o /watch/…).`
+Invia un file, oppure un indirizzo di AnimeUnity (/anime/…) o StreamingCommunity (/titles/… o /watch/…), serie o film.`
 
 func (b *Bot) command(ctx context.Context, m Message, chat store.Chat) {
 	name, argument, _ := strings.Cut(m.Text, " ")
@@ -493,19 +493,44 @@ func (b *Bot) addAnimeUnity(ctx context.Context, m Message, chat store.Chat, add
 }
 
 func (b *Bot) addStreamingCommunity(ctx context.Context, m Message, chat store.Chat, address string) {
-	name, found, err := source.StreamingCommunity(ctx, address)
+	title, err := source.StreamingCommunity(ctx, address)
 	if err != nil {
 		b.failSite(ctx, m, "StreamingCommunity", err)
 		return
 	}
+	if title.Movie {
+		b.addMovie(ctx, m, chat, title)
+		return
+	}
 	var episodes []episode
-	for _, e := range found {
-		filename := fmt.Sprintf("%s S%02dE%s [StreamingCommunity].mp4", name, e.Season, e.Label())
+	for _, e := range title.Episodes {
+		filename := fmt.Sprintf("%s S%02dE%s [StreamingCommunity].mp4", title.Name, e.Season, e.Label())
 		episodes = append(episodes, episode{e.Season, e.Number, filename, store.Payload{
 			PageURL: e.PageURL, TitleID: e.TitleID, EpisodeID: e.ID, EpisodeNumber: e.Number,
 		}})
 	}
-	b.addSeries(ctx, m, chat, store.StreamingCommunity, name, episodes)
+	b.addSeries(ctx, m, chat, store.StreamingCommunity, title.Name, episodes)
+}
+
+func (b *Bot) addMovie(ctx context.Context, m Message, chat store.Chat, title source.StreamingTitle) {
+	dir, ok := b.destination(ctx, m, chat, false)
+	if !ok {
+		return
+	}
+	name := title.Name
+	if title.Year != "" {
+		name += " (" + title.Year + ")"
+	}
+	name = folders.Clean(name)
+	film := title.Episodes[0]
+	target := path.Join(dir, name, name+" [StreamingCommunity].mp4")
+	_, err := b.queue.Add(ctx, store.Download{ChatID: m.ChatID, MessageID: m.ID, Source: store.StreamingCommunity, Path: target,
+		Payload: store.Payload{PageURL: film.PageURL, TitleID: film.TitleID}})
+	if err != nil {
+		b.fail(m, err)
+		return
+	}
+	b.reply(m, fmt.Sprintf("<b>%s</b>\nDestinazione: %s\nFilm in coda.", html.EscapeString(name), folder(path.Dir(target))))
 }
 
 func (b *Bot) failSite(ctx context.Context, m Message, site string, err error) {

@@ -91,6 +91,33 @@ func TestDirectResumes(t *testing.T) {
 	}
 }
 
+func TestDirectFewConnections(t *testing.T) {
+	data := content(5 * minMultipart)
+	var open, refused atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer open.Add(-1)
+		if open.Add(1) > 2 {
+			refused.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "file.part")
+	var err error
+	for range 5 {
+		if err = (&Direct{Path: path}).Run(t.Context(), server.URL, true, &Progress{}); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err, refused.Load())
+	}
+	check(t, path, data)
+}
+
 type countingWriter struct {
 	http.ResponseWriter
 	sent *atomic.Int64

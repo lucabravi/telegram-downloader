@@ -33,7 +33,7 @@ func inertia(props string) string {
 
 func TestFindURLs(t *testing.T) {
 	for text, want := range map[string]string{
-		"guarda https://www.animeunity.so/anime/12-nome-bello/345?x=1.": "https://www.animeunity.so/anime/12-nome-bello",
+		"guarda https://www.animeunity.so/anime/12-nome-bello/345?x=1.": "https://www.animeunity.so/anime/12-nome-bello/345",
 		"(https://animeunity.so/anime/12-nome)":                         "https://animeunity.so/anime/12-nome",
 		"https://example.com/anime/12-nome":                             "",
 	} {
@@ -53,33 +53,35 @@ func TestFindURLs(t *testing.T) {
 }
 
 func TestAnimeUnity(t *testing.T) {
-	const base = "https://www.animeunity.so"
+	const base = "https://animeunity.cv"
+	embed := func(id int) string {
+		return fmt.Sprintf(`{"anime":{"title":"Nome & Co Season 2"},"video":{"language":"ita"},"embedUrl":"https://player/%d"}`, id)
+	}
 	use(t, pages{
-		base + "/anime/12-nome":                                `<title>AnimeUnity ~ Nome &amp; Co Season 2 Streaming e Download</title>`,
-		base + "/info_api/12-nome":                             `{"title":"x","episodes_count":"3"}`,
-		base + "/info_api/12-nome/0?start_range=0&end_range=4": `{"episodes":[{"id":9,"number":"10"},{"id":"8","number":9.5,"link":"https://cdn/b.mp4"},{"id":7,"number":"1","file_name":"N_S03E01.mp4"}]}`,
-		base + "/embed-url/9":                                  "//player/9\n",
-		"https://player/9":                                     `window.downloadUrl = 'https://cdn/a.mp4?filename=Nome%3A+10.mp4&expires=5'`,
-		base + "/embed-url/8":                                  "niente",
-		base + "/embed-url/7":                                  "niente",
+		base + "/anime/12-nome/71":                inertia(embed(71)),
+		base + "/anime/12-nome/81":                inertia(embed(81)),
+		base + "/anime/12-nome/91":                inertia(embed(91)),
+		base + "/api/anime/12/episodes?start=1":   `{"total":121,"tab_size":120,"episodes":[{"number":"10","videos":[{"id":90,"language":"jpn"},{"id":91,"language":"ita"}]},{"number":9.5,"videos":[{"id":"81","language":"ita"}]}]}`,
+		base + "/api/anime/12/episodes?start=121": `{"total":121,"tab_size":120,"episodes":[{"number":"1","videos":[{"id":71,"language":"ita"}]},{"number":"2","videos":[{"id":60,"language":"jpn"}]},{"number":"3","videos":[{"id":61,"language":"ita","is_hidden":true}]}]}`,
+		"https://player/71":                       "niente",
+		"https://player/81":                       `window.downloadUrl = 'https://cdn/b.mp4?filename=N.S03E09.mp4'`,
+		"https://player/91":                       `window.downloadUrl = 'https://cdn/a.mp4?filename=Nome%3A+10.mp4&expires=5'`,
 	})
-	name, episodes, err := AnimeUnity(t.Context(), base+"/anime/12-nome/99")
+	name, episodes, err := AnimeUnity(t.Context(), base+"/anime/12-nome/91")
 	if err != nil || name != "Nome & Co" {
 		t.Fatal(name, err)
 	}
 	want := []Episode{
-		{8, "9.5", "", "https://cdn/b.mp4", 2},
-		{9, "10", "Nome 10 [AnimeUnity].mp4", "https://cdn/a.mp4?filename=Nome%3A+10.mp4&expires=5", 2},
+		{81, "9.5", "N.S03E09 [AnimeUnity].mp4", "https://cdn/b.mp4?filename=N.S03E09.mp4", 3},
+		{91, "10", "Nome 10 [AnimeUnity].mp4", "https://cdn/a.mp4?filename=Nome%3A+10.mp4&expires=5", 2},
 	}
-	want[0].Filename = "httpscdnb [AnimeUnity].mp4"
 	if !slices.Equal(episodes, want) {
 		t.Fatalf("%+v", episodes)
 	}
-	address, id, err := RefreshAnimeUnity(t.Context(), base+"/anime/12-nome", 1111, "9.50")
-	if err != nil || id != 8 || address != "https://cdn/b.mp4" {
-		t.Fatal(address, id, err)
+	if address, err := RefreshAnimeUnity(t.Context(), base+"/anime/12-nome", 81); err != nil || address != want[0].URL {
+		t.Fatal(address, err)
 	}
-	if _, _, err := RefreshAnimeUnity(t.Context(), base+"/anime/12-nome", 1111, "77"); err == nil {
+	if _, err := RefreshAnimeUnity(t.Context(), base+"/anime/12-nome", 77); err == nil {
 		t.Fatal("atteso un errore")
 	}
 }
@@ -103,10 +105,11 @@ func TestStreamingCommunity(t *testing.T) {
 		base + "/it/iframe/115?episode_id=101&next_episode=1":     `<iframe class="x" src="https://vixcloud.co/embed/72?scz=1&amp;lang=en&canPlayFHD=1"></iframe>`,
 		"https://vixcloud.co/embed/72?scz=1&lang=en&canPlayFHD=1": `<script>window.video = {name: 'x', id: '72'}; const params = {'token': 'abc', 'expires': 199};</script>`,
 	})
-	name, episodes, err := StreamingCommunity(t.Context(), base+"/it/watch/115")
-	if err != nil || name != "Rick & Morty" {
-		t.Fatal(name, err)
+	found, err := StreamingCommunity(t.Context(), base+"/it/watch/115")
+	if err != nil || found.Name != "Rick & Morty" || found.Movie {
+		t.Fatal(found, err)
 	}
+	episodes := found.Episodes
 	if got := fmt.Sprint(episodes); got != "[{101 115 1 2 "+base+"/it/titles/115-rick} {102 115 1 10 "+base+"/it/titles/115-rick} {201 115 2 1 "+base+"/it/titles/115-rick}]" {
 		t.Fatal(got)
 	}
@@ -117,5 +120,22 @@ func TestStreamingCommunity(t *testing.T) {
 	playlist, _ := url.Parse(stream.PlaylistURL)
 	if playlist.Path != "/playlist/72" || playlist.RawQuery != "expires=199&h=1&lang=en&scz=1&token=abc" || !strings.HasPrefix(stream.Referer, "https://vixcloud.co/embed/72") {
 		t.Fatal(stream)
+	}
+}
+
+func TestStreamingCommunityMovie(t *testing.T) {
+	const base = "https://streamingcommunityz.taxi"
+	use(t, pages{
+		base + "/it/titles/44-film":           inertia(`{"title":{"id":44,"name":"Film","slug":"film","type":"movie","release_date":"2015-02-05","seasons":[],"seasons_count":0},"loadedSeason":null}`),
+		base + "/it/iframe/44":                `<iframe src="https://vixcloud.co/embed/9?lang=it"></iframe>`,
+		"https://vixcloud.co/embed/9?lang=it": `<script>window.video = {id: '9'}; window.masterPlaylist = {params: {'token': 'abc', 'expires': 199}, url: 'https://vixcloud.cc/playlist/9?b=1'}</script>`,
+	})
+	found, err := StreamingCommunity(t.Context(), base+"/it/titles/44-film")
+	if err != nil || !found.Movie || found.Year != "2015" || len(found.Episodes) != 1 {
+		t.Fatal(found, err)
+	}
+	stream, err := StreamingCommunityStream(t.Context(), found.Episodes[0].PageURL, 44, 0)
+	if err != nil || stream.PlaylistURL != "https://vixcloud.cc/playlist/9?b=1&expires=199&lang=it&token=abc" {
+		t.Fatal(stream, err)
 	}
 }
