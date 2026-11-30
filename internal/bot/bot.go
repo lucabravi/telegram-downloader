@@ -231,6 +231,7 @@ const help = `<b>Comandi</b>
 /usage · spazio su disco
 /autofolder · sottocartella con il nome del gruppo inoltrato
 /autoname · rinomina i file in SxxEyyy
+/autodest · film in movies, serie in series, AnimeUnity in anime
 /multipart · scarica i collegamenti diretti in più parti
 
 Invia un file, oppure un indirizzo di AnimeUnity (/anime/…) o StreamingCommunity (/titles/… o /watch/…), serie o film.`
@@ -296,6 +297,8 @@ func (b *Bot) command(ctx context.Context, m Message, chat store.Chat) {
 		toggle(&chat.AutoFolder, "Sottocartella automatica: stato")
 	case "autoname":
 		toggle(&chat.AutoName, "Rinomina automatica: stato")
+	case "autodest":
+		toggle(&chat.AutoDest, "Destinazione automatica: stato")
 	case "multipart":
 		toggle(&chat.Multipart, "Download in più parti: stato")
 	}
@@ -440,7 +443,7 @@ func (b *Bot) destination(ctx context.Context, m Message, chat store.Chat, needF
 		return "", false
 	}
 	if chat.AutoFolder && folders.Clean(m.ForwardedFrom) != "" {
-		made, err := b.root.Make(chat.Dir, m.ForwardedFrom)
+		made, err := b.autoFolder(ctx, chat.Dir, m.ForwardedFrom)
 		if err != nil {
 			b.fail(m, err)
 			return "", false
@@ -448,6 +451,36 @@ func (b *Bot) destination(ctx context.Context, m Message, chat store.Chat, needF
 		return made, true
 	}
 	return chat.Dir, true
+}
+
+// Cartelle dei collegamenti quando la destinazione è automatica.
+const (
+	moviesFolder = "movies"
+	seriesFolder = "series"
+	animeFolder  = "anime"
+)
+
+// typed è la destinazione di un collegamento: quella del suo tipo, o la cartella corrente se ne
+// fa parte o se la destinazione automatica è disattivata.
+func (b *Bot) typed(ctx context.Context, m Message, chat store.Chat, base string) (string, bool) {
+	if chat.AutoDest && chat.Dir != base && !strings.HasPrefix(chat.Dir, base+"/") {
+		return base, true
+	}
+	return b.destination(ctx, m, chat, false)
+}
+
+// autoFolder sceglie la sottocartella di parent per name, che può essere stata rinominata, e la
+// registra se è nuova. La crea il download.
+func (b *Bot) autoFolder(ctx context.Context, parent, name string) (string, error) {
+	name = folders.Clean(name)
+	if known, err := b.store.AutoFolder(ctx, parent, name); known != "" || err != nil {
+		return known, err
+	}
+	dir := path.Join(parent, name)
+	if b.root.Exists(dir) {
+		return dir, nil
+	}
+	return dir, b.store.AddAutoFolder(ctx, parent, name, dir)
 }
 
 func (b *Bot) addFile(ctx context.Context, m Message, chat store.Chat) {
@@ -514,7 +547,7 @@ func (b *Bot) addStreamingCommunity(ctx context.Context, m Message, chat store.C
 }
 
 func (b *Bot) addMovie(ctx context.Context, m Message, chat store.Chat, title source.StreamingTitle) {
-	dir, ok := b.destination(ctx, m, chat, false)
+	dir, ok := b.typed(ctx, m, chat, moviesFolder)
 	if !ok {
 		return
 	}
@@ -523,9 +556,14 @@ func (b *Bot) addMovie(ctx context.Context, m Message, chat store.Chat, title so
 		name += " (" + title.Year + ")"
 	}
 	name = folders.Clean(name)
+	dir, err := b.autoFolder(ctx, dir, name)
+	if err != nil {
+		b.fail(m, err)
+		return
+	}
 	film := title.Episodes[0]
-	target := path.Join(dir, name, name+" [StreamingCommunity].mp4")
-	_, err := b.queue.Add(ctx, store.Download{ChatID: m.ChatID, MessageID: m.ID, Source: store.StreamingCommunity, Path: target,
+	target := path.Join(dir, name+" [StreamingCommunity].mp4")
+	_, err = b.queue.Add(ctx, store.Download{ChatID: m.ChatID, MessageID: m.ID, Source: store.StreamingCommunity, Path: target,
 		Payload: store.Payload{PageURL: film.PageURL, TitleID: film.TitleID}})
 	if err != nil {
 		b.fail(m, err)
@@ -542,7 +580,11 @@ func (b *Bot) failSite(ctx context.Context, m Message, site string, err error) {
 }
 
 func (b *Bot) addSeries(ctx context.Context, m Message, chat store.Chat, from store.Source, name string, episodes []episode) {
-	dir, ok := b.destination(ctx, m, chat, false)
+	base := seriesFolder
+	if from == store.AnimeUnity {
+		base = animeFolder
+	}
+	dir, ok := b.typed(ctx, m, chat, base)
 	if !ok {
 		return
 	}
@@ -550,7 +592,11 @@ func (b *Bot) addSeries(ctx context.Context, m Message, chat store.Chat, from st
 	if series == "" {
 		series = string(from)
 	}
-	dir = path.Join(dir, series)
+	dir, err := b.autoFolder(ctx, dir, series)
+	if err != nil {
+		b.fail(m, err)
+		return
+	}
 	seen, seasons := map[string]bool{}, map[int]bool{}
 	var queued, present int
 	var first, last string
@@ -559,8 +605,13 @@ func (b *Bot) addSeries(ctx context.Context, m Message, chat store.Chat, from st
 		if filename == "" {
 			filename = "episodio-" + e.number + ".mp4"
 		}
-		target := unique(path.Join(dir, fmt.Sprintf("Season %02d", e.season), filename), seen)
-		_, err := b.queue.Add(ctx, store.Download{ChatID: m.ChatID, MessageID: m.ID, Source: from, Path: target, Payload: e.payload})
+		season, err := b.autoFolder(ctx, dir, fmt.Sprintf("Season %02d", e.season))
+		if err != nil {
+			b.fail(m, err)
+			return
+		}
+		target := unique(path.Join(season, filename), seen)
+		_, err = b.queue.Add(ctx, store.Download{ChatID: m.ChatID, MessageID: m.ID, Source: from, Path: target, Payload: e.payload})
 		switch {
 		case errors.Is(err, queue.ErrExists) || errors.Is(err, queue.ErrQueued):
 			present++

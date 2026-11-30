@@ -41,6 +41,12 @@ CREATE TABLE IF NOT EXISTS download (
     started_at INTEGER NOT NULL DEFAULT 0,
     finished_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS folder (
+    path TEXT NOT NULL PRIMARY KEY,
+    parent TEXT NOT NULL,
+    name TEXT NOT NULL,
+    UNIQUE (parent, name)
+);
 CREATE INDEX IF NOT EXISTS download_state ON download(state, id);
 CREATE INDEX IF NOT EXISTS download_message ON download(chat_id, message_id);
 `
@@ -99,6 +105,7 @@ type Chat struct {
 	AutoFolder bool
 	AutoName   bool
 	Multipart  bool
+	AutoDest   bool // i collegamenti vanno nella cartella del loro tipo
 }
 
 // Store è il database.
@@ -116,15 +123,17 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("database %s: %w", path, err)
 	}
-	// I database più vecchi non hanno la colonna multipart.
-	var columns int
-	err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('chat') WHERE name = 'multipart'`).Scan(&columns)
-	if err == nil && columns == 0 {
-		_, err = db.Exec(`ALTER TABLE chat ADD COLUMN multipart BOOLEAN DEFAULT 1`)
-	}
-	if err != nil {
-		db.Close()
-		return nil, err
+	// I database più vecchi non hanno queste colonne.
+	for _, name := range []string{"multipart", "autodest"} {
+		var columns int
+		err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('chat') WHERE name = ?`, name).Scan(&columns)
+		if err == nil && columns == 0 {
+			_, err = db.Exec(`ALTER TABLE chat ADD COLUMN ` + name + ` BOOLEAN DEFAULT 1`)
+		}
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	return &Store{db}, nil
 }
@@ -145,15 +154,15 @@ func (s *Store) Chat(ctx context.Context, id int64, messageID int) (Chat, error)
 		return Chat{}, err
 	}
 	chat := Chat{ID: id}
-	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(current_dir, ''), '.'), COALESCE(autofolder, 0), COALESCE(autoname, 0), COALESCE(multipart, 1)
-		FROM chat WHERE id = ?`, id).Scan(&chat.Dir, &chat.AutoFolder, &chat.AutoName, &chat.Multipart)
+	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(current_dir, ''), '.'), COALESCE(autofolder, 0), COALESCE(autoname, 0), COALESCE(multipart, 1), COALESCE(autodest, 1)
+		FROM chat WHERE id = ?`, id).Scan(&chat.Dir, &chat.AutoFolder, &chat.AutoName, &chat.Multipart, &chat.AutoDest)
 	return chat, err
 }
 
 // SaveChat salva le preferenze della chat.
 func (s *Store) SaveChat(ctx context.Context, chat Chat) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE chat SET current_dir = ?, autofolder = ?, autoname = ?, multipart = ? WHERE id = ?`,
-		chat.Dir, chat.AutoFolder, chat.AutoName, chat.Multipart, chat.ID)
+	_, err := s.db.ExecContext(ctx, `UPDATE chat SET current_dir = ?, autofolder = ?, autoname = ?, multipart = ?, autodest = ? WHERE id = ?`,
+		chat.Dir, chat.AutoFolder, chat.AutoName, chat.Multipart, chat.AutoDest, chat.ID)
 	return err
 }
 
@@ -312,6 +321,57 @@ func (s *Store) Totals(ctx context.Context, since time.Time) (completed, failed 
 	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(sum(state = 'completed'), 0), COALESCE(sum(state = 'failed'), 0),
 		COALESCE(sum(CASE WHEN state = 'completed' THEN size END), 0) FROM download WHERE finished_at >= ?`, since.Unix()).Scan(&completed, &failed, &bytes)
 	return
+}
+
+// AutoFolder restituisce la cartella che il bot usa per name dentro parent: il nome può essere
+// stato cambiato dopo. Restituisce "" se il bot non ne ha ancora una.
+func (s *Store) AutoFolder(ctx context.Context, parent, name string) (path string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT path FROM folder WHERE parent = ? AND name = ?`, parent, name).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return path, err
+}
+
+// AddAutoFolder registra una cartella creata dal bot.
+func (s *Store) AddAutoFolder(ctx context.Context, parent, name, path string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO folder (path, parent, name) VALUES (?, ?, ?)`, path, parent, name)
+	return err
+}
+
+// AutoFolders elenca le cartelle create dal bot.
+func (s *Store) AutoFolders(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM folder ORDER BY path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := []string{}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		found = append(found, path)
+	}
+	return found, rows.Err()
+}
+
+// RenameFolder sposta tutto ciò che sta in una cartella: download, preferenze e sottocartelle.
+func (s *Store) RenameFolder(ctx context.Context, from, to string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, column := range [][2]string{{"download", "path"}, {"chat", "current_dir"}, {"folder", "path"}, {"folder", "parent"}} {
+		query := strings.NewReplacer("{t}", column[0], "{c}", column[1]).Replace(
+			`UPDATE {t} SET {c} = ?1 || substr({c}, length(?2) + 1) WHERE {c} = ?2 OR substr({c}, 1, length(?2) + 1) = ?2 || '/'`)
+		if _, err := tx.ExecContext(ctx, query, to, from); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) list(ctx context.Context, query string, args ...any) ([]Download, error) {

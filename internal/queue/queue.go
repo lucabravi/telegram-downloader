@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,6 +30,10 @@ var (
 	ErrNotFound   = errors.New("download non trovato")
 	ErrNotActive  = errors.New("il download non è in corso né in coda")
 	ErrNotEnded   = errors.New("si può ripetere solo un download fallito o fermato")
+	ErrNotAuto    = errors.New("si può rinominare solo una cartella creata dal bot")
+	ErrBusy       = errors.New("nella cartella c'è un download in corso")
+	ErrName       = errors.New("il nome della cartella non è valido")
+	ErrTaken      = errors.New("esiste già una cartella con quel nome")
 	ErrNotStopped = errors.New("il download non è fermato")
 )
 
@@ -335,7 +340,6 @@ func (q *Queue) download(ctx context.Context, j *job) error {
 	if usage, err := q.root.Usage(); err == nil && d.Size > usage.Free {
 		return errors.New("spazio su disco insufficiente")
 	}
-	created := missing(filepath.Dir(final))
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 		return err
 	}
@@ -351,36 +355,93 @@ func (q *Queue) download(ctx context.Context, j *job) error {
 		return os.Rename(part, final)
 	}
 	os.Remove(part)
-	q.removeFolders(d.ID, created)
+	q.removeFolders(d)
 	return err
 }
 
-// missing elenca le cartelle da creare per un percorso, dalla più interna.
-func missing(dir string) (dirs []string) {
-	for {
-		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) || dir == filepath.Dir(dir) {
-			return dirs
-		}
-		dirs = append(dirs, dir)
-		dir = filepath.Dir(dir)
-	}
-}
-
-// removeFolders toglie le cartelle create per un download non riuscito, se sono vuote e non
-// servono a un altro download in corso.
-func (q *Queue) removeFolders(id int64, dirs []string) {
+// removeFolders toglie le cartelle create dal bot che un download non riuscito lascia vuote, se
+// non servono a un altro in corso.
+func (q *Queue) removeFolders(d store.Download) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for _, dir := range dirs {
-		for other, job := range q.running {
-			if path, err := q.root.Abs(job.download.Path); other != id && err == nil && strings.HasPrefix(path, dir+string(filepath.Separator)) {
-				return
-			}
-		}
-		if os.Remove(dir) != nil {
+	auto, err := q.store.AutoFolders(context.WithoutCancel(q.ctx))
+	if err != nil {
+		log.Printf("Cartelle create dal bot non lette: %v", err)
+		return
+	}
+	for dir := path.Dir(d.Path); slices.Contains(auto, dir) && !q.busy(dir, d.ID); dir = path.Dir(dir) {
+		absolute, err := q.root.Abs(dir)
+		if err != nil || os.Remove(absolute) != nil {
 			return
 		}
 	}
+}
+
+// busy indica se nella cartella c'è un download in corso, oltre a except. Va chiamata con q.mu.
+func (q *Queue) busy(dir string, except int64) bool {
+	for id, job := range q.running {
+		if id != except && strings.HasPrefix(job.download.Path, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// Rename cambia nome a una cartella creata dal bot e ne restituisce il nuovo percorso. I prossimi
+// download della stessa serie useranno quella.
+func (q *Queue) Rename(ctx context.Context, dir, name string) (string, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	auto, err := q.store.AutoFolders(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(auto, dir) {
+		return "", ErrNotAuto
+	}
+	if name = folders.Clean(name); name == "" || name == "." || name == ".." {
+		return "", ErrName
+	}
+	to := path.Join(path.Dir(dir), name)
+	if to == dir {
+		return dir, nil
+	}
+	if q.busy(dir, 0) {
+		return "", ErrBusy
+	}
+	from, err := q.root.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	target, err := q.root.Abs(to)
+	if err != nil {
+		return "", err
+	}
+	before, err := os.Stat(from)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", ErrNotFound
+	} else if err != nil {
+		return "", err
+	}
+	// Cambiando solo le maiuscole, su alcuni dischi è la stessa cartella.
+	if existing, err := os.Stat(target); err == nil && !os.SameFile(before, existing) || slices.Contains(auto, to) {
+		return "", ErrTaken
+	}
+	if err := os.Rename(from, target); err != nil {
+		return "", err
+	}
+	if err := q.store.RenameFolder(ctx, dir, to); err != nil {
+		if undo := os.Rename(target, from); undo != nil {
+			log.Printf("Cartella %s non ripristinata: %v", dir, undo)
+		}
+		return "", err
+	}
+	for i := range q.waiting {
+		if rest, ok := strings.CutPrefix(q.waiting[i].Path, dir+"/"); ok {
+			q.waiting[i].Path = to + "/" + rest
+		}
+	}
+	return to, nil
 }
 
 func (q *Queue) attempts(ctx context.Context, j *job, part string) error {

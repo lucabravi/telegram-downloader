@@ -57,6 +57,7 @@
 .tree summary .tree-name { font-weight: 650; }
 .tree-info { color: var(--bs-secondary-color); font-size: .78rem; text-align: right; font-variant-numeric: tabular-nums; }
 .tree-info .bad { color: var(--bs-danger-text-emphasis); }
+.tree-rename { flex: 0 0 auto; order: 1; }
 .tree-files { border-left: 1px solid var(--bs-border-color); padding-left: .35rem; }
 .tree-file { font-size: .88rem; }
 .more-files { margin-block: .35rem .6rem; }
@@ -81,6 +82,7 @@
   .tree summary, .tree-file { flex-wrap: wrap; padding-inline: .3rem; }
   .tree-file .tree-name { flex-basis: 100%; }
   .tree-info { text-align: left; }
+  .tree-rename { order: 0; }
   .tree summary .tree-info { flex-basis: 100%; padding-left: 2.6rem; }
   .tree-file .row-actions { margin-left: auto; }
 }

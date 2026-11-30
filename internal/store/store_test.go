@@ -26,10 +26,10 @@ func TestOldDatabaseIsUpgraded(t *testing.T) {
 	}
 	defer s.Close()
 	chat, err := s.Chat(t.Context(), 7, 4)
-	if err != nil || chat != (Chat{ID: 7, Dir: "Anime", AutoFolder: true, Multipart: true}) {
+	if err != nil || chat != (Chat{ID: 7, Dir: "Anime", AutoFolder: true, Multipart: true, AutoDest: true}) {
 		t.Fatalf("%+v %v", chat, err)
 	}
-	chat.Multipart = false
+	chat.Multipart, chat.AutoDest = false, false
 	if err := s.SaveChat(t.Context(), chat); err != nil {
 		t.Fatal(err)
 	}

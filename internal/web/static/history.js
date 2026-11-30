@@ -3,6 +3,7 @@ import {action, alertMessage, bytes, duration, element, fileName, moment, reques
 const states = {completed: ["good", "Riuscito"], failed: ["bad", "Non riuscito"], stopped: ["warn", "Fermato"]};
 const form = document.getElementById("filters");
 const open = new Set();
+let auto = new Set();
 let page = 1;
 let latest = 0;
 let view = "list";
@@ -90,8 +91,10 @@ function contentOf(node) {
 function branch(node) {
   const info = element("span", {class: "tree-info"}, `${fileLabel(node.count)} · ${bytes(node.bytes)} · ${moment(node.last)}`,
     node.failed ? element("span", {class: "bad"}, ` · ${node.failed} ${node.failed === 1 ? "fallito" : "falliti"}`) : "");
+  const rename = auto.has(node.path) ? element("button", {type: "button", class: "btn btn-sm btn-soft tree-rename", title: "Rinomina", "aria-label": `Rinomina ${node.name}`,
+    onclick: (event) => { event.preventDefault(); renameFolder(node); }}, element("i", {class: "bi bi-pencil", "aria-hidden": "true"})) : "";
   const details = element("details", {}, element("summary", {}, element("i", {class: "bi bi-chevron-right", "aria-hidden": "true"}),
-    element("i", {class: "bi bi-folder2", "aria-hidden": "true"}), element("span", {class: "tree-name"}, node.name), info));
+    element("i", {class: "bi bi-folder2", "aria-hidden": "true"}), element("span", {class: "tree-name"}, node.name), rename, info));
   let filled = false;
   const fill = () => {
     if (!filled) details.append(...contentOf(node));
@@ -107,7 +110,23 @@ function branch(node) {
 const empty = () => element("div", {class: "empty-state"}, element("strong", {}, "Nessun download"),
   element("span", {}, filters().size ? "Prova a cambiare i filtri." : "I download conclusi compaiono qui."));
 
-function showFolders(folders) {
+async function renameFolder(node) {
+  const name = prompt("Nuovo nome della cartella", node.name)?.trim();
+  if (!name || name === node.name) return;
+  try {
+    const {path} = await request("/api/folders/rename", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path: node.path, name})});
+    for (const opened of [...open]) {
+      if (opened === node.path || opened.startsWith(`${node.path}/`)) { open.delete(opened); open.add(path + opened.slice(node.path.length)); }
+    }
+  } catch (error) {
+    alertMessage(error.message);
+  }
+  load();
+}
+
+function showFolders(result) {
+  const {folders} = result;
+  auto = new Set(result.auto);
   const tree = treeOf(folders);
   // Una cartella sola si apre da sé, come le poche trovate da una ricerca.
   for (let node = tree; node.children.size === 1 && !node.own;) { node = node.children.values().next().value; open.add(node.path); }

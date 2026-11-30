@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -32,6 +33,7 @@ type Queue interface {
 	Stop(ctx context.Context, id int64) error
 	Retry(ctx context.Context, id int64) error
 	Delete(ctx context.Context, id int64) error
+	Rename(ctx context.Context, dir, name string) (string, error)
 }
 
 // Options sono le parti che compongono l'app.
@@ -89,6 +91,7 @@ func NewHandler(options Options) (http.Handler, error) {
 	mux.HandleFunc("POST /api/downloads/{id}/stop", s.change(func(ctx context.Context, id int64) error { return s.Queue.Stop(ctx, id) }))
 	mux.HandleFunc("POST /api/downloads/{id}/retry", s.change(func(ctx context.Context, id int64) error { return s.Queue.Retry(ctx, id) }))
 	mux.HandleFunc("POST /api/downloads/{id}/delete", s.change(func(ctx context.Context, id int64) error { return s.Queue.Delete(ctx, id) }))
+	mux.HandleFunc("POST /api/folders/rename", s.rename)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.Store.Ping(r.Context()); err != nil {
 			writeError(w, err)
@@ -216,7 +219,31 @@ func (s *server) folders(w http.ResponseWriter, r *http.Request) {
 	for _, f := range found {
 		items = append(items, folderItem{Path: f.Path, Count: f.Count, Failed: f.Failed, Bytes: f.Bytes, Last: f.Last.Unix()})
 	}
-	writeJSON(w, http.StatusOK, items)
+	auto, err := s.Store.AutoFolders(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	auto = slices.DeleteFunc(auto, func(path string) bool { return !s.Root.Exists(path) })
+	writeJSON(w, http.StatusOK, map[string]any{"folders": items, "auto": auto})
+}
+
+func (s *server) rename(w http.ResponseWriter, r *http.Request) {
+	var request struct{ Path, Name string }
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&request); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Richiesta non valida."})
+		return
+	}
+	path, err := s.Queue.Rename(context.WithoutCancel(r.Context()), request.Path, request.Name)
+	if errors.Is(err, queue.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "La cartella non c'è più."})
+		return
+	}
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"path": path})
 }
 
 func filterOf(r *http.Request) store.Filter {
@@ -246,7 +273,8 @@ func writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, queue.ErrNotFound):
 		code, message = http.StatusNotFound, "Download non trovato."
-	case errors.Is(err, queue.ErrNotActive), errors.Is(err, queue.ErrNotEnded), errors.Is(err, queue.ErrNotStopped), errors.Is(err, queue.ErrExists), errors.Is(err, queue.ErrQueued):
+	case errors.Is(err, queue.ErrNotActive), errors.Is(err, queue.ErrNotEnded), errors.Is(err, queue.ErrNotStopped), errors.Is(err, queue.ErrNotAuto),
+		errors.Is(err, queue.ErrBusy), errors.Is(err, queue.ErrName), errors.Is(err, queue.ErrTaken), errors.Is(err, queue.ErrExists), errors.Is(err, queue.ErrQueued):
 		code, message = http.StatusConflict, "Non si può: "+err.Error()+"."
 	case errors.Is(err, context.Canceled):
 		return

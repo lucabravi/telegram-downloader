@@ -24,6 +24,12 @@ func (f *fakeQueue) Snapshot() (active, waiting []queue.Item) {
 }
 func (f *fakeQueue) Stop(_ context.Context, id int64) error { f.stopped = id; return nil }
 func (f *fakeQueue) Delete(context.Context, int64) error    { return queue.ErrNotStopped }
+func (f *fakeQueue) Rename(_ context.Context, dir, name string) (string, error) {
+	if name == "" {
+		return "", queue.ErrName
+	}
+	return name, nil
+}
 func (f *fakeQueue) Retry(_ context.Context, id int64) error {
 	if f.retried = id; id == 404 {
 		return queue.ErrNotFound
@@ -54,9 +60,10 @@ func TestPagesAndAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body := ""
 	call := func(method, path string, code int, headers ...string) string {
 		t.Helper()
-		request := httptest.NewRequest(method, path, nil)
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
 		for i := 0; i+1 < len(headers); i += 2 {
 			request.Header.Set(headers[i], headers[i+1])
 		}
@@ -101,6 +108,13 @@ func TestPagesAndAPI(t *testing.T) {
 	call(http.MethodPost, "/api/downloads/404/retry", 404)
 	call(http.MethodPost, "/api/downloads/x/stop", 404)
 	call(http.MethodPost, "/api/downloads/13/stop", 403, "Sec-Fetch-Site", "cross-site")
+	call(http.MethodPost, "/api/folders/rename", 400)
+	body = `{"path":"A","name":""}`
+	call(http.MethodPost, "/api/folders/rename", 409)
+	body = `{"path":"A","name":"B"}`
+	if got := call(http.MethodPost, "/api/folders/rename", 200); !strings.Contains(got, `"path":"B"`) {
+		t.Fatal(got)
+	}
 	if q.stopped != 12 {
 		t.Fatal(q.stopped)
 	}

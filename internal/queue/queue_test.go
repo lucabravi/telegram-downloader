@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -238,12 +239,12 @@ func TestSpeed(t *testing.T) {
 
 func TestStopRemovesNewFolders(t *testing.T) {
 	f := newFixture(t, 2, 0, block)
+	auto(t, f.store, "Serie", "Serie/S1")
 	if _, err := f.root.Make("", "Mia"); err != nil {
 		t.Fatal(err)
 	}
 	first, second, mine := f.add(t, "Serie/S1/a"), f.add(t, "Serie/S1/b"), f.add(t, "Mia/c")
 	f.start(t)
-	f.state(t, first.ID, store.Running)
 	f.state(t, second.ID, store.Running)
 	for _, d := range []store.Download{first, second, mine} {
 		f.state(t, d.ID, store.Running)
@@ -255,7 +256,62 @@ func TestStopRemovesNewFolders(t *testing.T) {
 			t.Fatal("la cartella serve ancora")
 		}
 	}
-	if !f.root.Exists("Mia") {
-		t.Fatal("tolta una cartella non creata dal download")
+	if !f.root.Exists("Mia") || f.root.Exists("Serie") {
+		t.Fatal("cartelle sbagliate")
+	}
+}
+
+func auto(t *testing.T, data *store.Store, paths ...string) {
+	t.Helper()
+	for _, dir := range paths {
+		if err := data.AddAutoFolder(t.Context(), path.Dir(dir), path.Base(dir), dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRename(t *testing.T) {
+	f := newFixture(t, 1, 0, block)
+	auto(t, f.store, "anime/È uno", "anime/È uno/S1")
+	for _, dir := range []string{"anime/È uno/S1", "anime/È uno due", "anime/Altra"} {
+		if _, err := f.root.Make(path.Dir(dir), path.Base(dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waiting, near := f.add(t, "anime/È uno/S1/a"), f.add(t, "anime/È uno due/b")
+	for name, want := range map[string]error{"..": ErrName, "Altra": ErrTaken, "": ErrName} {
+		if _, err := f.Rename(t.Context(), "anime/È uno", name); !errors.Is(err, want) {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	for _, dir := range []string{"anime", "anime/Altra", "../x"} {
+		if _, err := f.Rename(t.Context(), dir, "Z"); !errors.Is(err, ErrNotAuto) {
+			t.Errorf("%q: %v", dir, err)
+		}
+	}
+	if got, err := f.Rename(t.Context(), "anime/È uno", "Nuovo: nome"); err != nil || got != "anime/Nuovo nome" {
+		t.Fatal(got, err)
+	}
+	if !f.root.Exists("anime/Nuovo nome/S1") || f.root.Exists("anime/È uno") {
+		t.Fatal("cartella non rinominata")
+	}
+	if got, err := f.store.AutoFolder(t.Context(), "anime", "È uno"); got != "anime/Nuovo nome" || err != nil {
+		t.Fatal(got, err)
+	}
+	if got, err := f.store.AutoFolder(t.Context(), "anime/Nuovo nome", "S1"); got != "anime/Nuovo nome/S1" || err != nil {
+		t.Fatal(got, err)
+	}
+	for id, want := range map[int64]string{waiting.ID: "anime/Nuovo nome/S1/a", near.ID: "anime/È uno due/b"} {
+		if d, err := f.store.Get(t.Context(), id); err != nil || d.Path != want {
+			t.Fatal(d.Path, err)
+		}
+	}
+	f.start(t)
+	f.state(t, waiting.ID, store.Running)
+	if active, _ := f.Snapshot(); active[0].Path != "anime/Nuovo nome/S1/a" {
+		t.Fatal(active[0].Path)
+	}
+	if _, err := f.Rename(t.Context(), "anime/Nuovo nome", "X"); !errors.Is(err, ErrBusy) {
+		t.Fatal(err)
 	}
 }

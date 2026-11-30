@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -241,8 +242,48 @@ func TestSeries(t *testing.T) {
 		}
 		time.Sleep(10 * time.Second)
 		want(t, f.chat.all(), "Riusciti: 3")
-		if strings.Count(f.chat.all(), "Download conclusi") != 1 || !f.root.Exists("Nome due/Season 01/uno_2.mp4") {
+		if strings.Count(f.chat.all(), "Download conclusi") != 1 || !f.root.Exists("anime/Nome due/Season 01/uno_2.mp4") {
 			t.Fatal(f.chat.all())
+		}
+	})
+}
+
+func TestAutoDestination(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, true)
+		defer f.stop()
+		c, _ := f.data.Chat(t.Context(), 5, 1)
+		for dir, want := range map[string]string{".": "series", "anime": "series", "series": "series", "series/Mie": "series/Mie", "series 2": "series"} {
+			c.Dir = dir
+			if _, err := f.root.Make(path.Dir(dir), path.Base(dir)); dir != "." && err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := f.typed(t.Context(), Message{ChatID: 5}, c, seriesFolder); !ok || got != want {
+				t.Errorf("%q: %q", dir, got)
+			}
+		}
+		f.receive(t, Message{ID: 2, Text: "/autodest"})
+		want(t, f.chat.all(), "Destinazione automatica: stato disattivato")
+		c, _ = f.data.Chat(t.Context(), 5, 3)
+		c.Dir = "anime"
+		if got, ok := f.typed(t.Context(), Message{ChatID: 5}, c, seriesFolder); !ok || got != "anime" {
+			t.Error(got)
+		}
+		// Una cartella già presente non è del bot; una nuova sì, e se ne ricorda il nuovo nome.
+		if got, err := f.autoFolder(t.Context(), "series", "Mie"); got != "series/Mie" || err != nil {
+			t.Fatal(got, err)
+		}
+		if got, err := f.autoFolder(t.Context(), "series", "Nuova?"); got != "series/Nuova" || err != nil {
+			t.Fatal(got, err)
+		}
+		if err := f.data.RenameFolder(t.Context(), "series/Nuova", "series/Altra"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := f.autoFolder(t.Context(), "series", "Nuova?"); got != "series/Altra" || err != nil {
+			t.Fatal(got, err)
+		}
+		if found, err := f.data.AutoFolders(t.Context()); len(found) != 1 || err != nil {
+			t.Fatal(found, err)
 		}
 	})
 }
