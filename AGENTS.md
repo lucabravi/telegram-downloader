@@ -1,49 +1,19 @@
 # AGENTS
 
-Project: Telegram downloader bot (Pyrogram).
+Bot Telegram in Go che scarica file e serie, con pagina di controllo.
 
-Quick context
-- Source code lives in `telegram-downloader/`.
-- Entry point: `python -m bot` from `telegram-downloader/`.
-- Requirements file: `telegram-downloader/requirements.txt`.
-- Dev test requirements: `telegram-downloader/requirements-dev.txt`.
-- SQLite DB path: `/db/database_file.db`.
-- Downloads root default: `/data` (env `DOWNLOAD_FOLDER`).
+- `main.go`: configurazione, avvio e arresto; qui si collegano le sorgenti alla coda.
+- `internal/store`: database SQLite. La tabella `chat` è quella della vecchia versione in Python.
+- `internal/folders`: percorsi dentro la cartella dei download. Nessun percorso va usato senza passare da qui.
+- `internal/source`: lettura delle pagine di AnimeUnity e StreamingCommunity.
+- `internal/fetch`: scaricamento diretto e HLS con FFmpeg.
+- `internal/queue`: coda, tentativi e ripresa.
+- `internal/tgram`: collegamento a Telegram con gotd/td.
+- `internal/bot`: comandi e messaggi.
+- `internal/web`: pagine e API. Lo stile comune viene da `rhapso-ui`.
 
-Docker
-- Dockerfile lives in repo root; build uses context `./telegram-downloader`.
-- Compose mounts `/db` for SQLite and `/data` for downloads.
-
-Env vars
-- Required: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `BOT_TOKEN`, `ADMINS`.
-- Optional: `ALLOW_ROOT_FOLDER`, `DOWNLOAD_FOLDER`.
-
-How it works
-- All commands are admin-only via `ADMINS` checks.
-- Virtual FS is rooted at `DOWNLOAD_FOLDER` and prevents escaping the root.
-- `/mkdir` sanitizes names and returns the relative path created.
-- `/ls` lists directories/files alphabetically (case-insensitive).
-- Downloads are queued; the manager runs up to `max_concurrent_transmissions`.
-- Each download keeps a single “origin” message for start/finish status.
-- A single per-chat status message summarizes all active downloads.
-
-Rate limiting
-- `catch_rate_limit` applies a local 3 msgs/second throttle and handles FloodWait.
-- A message queue guarantees delivery of “must-send” messages without blocking downloads.
-- Status message is edited when still last; otherwise it is deleted and re-sent.
-
-Logging
-- Pyrogram INFO logs are suppressed; warnings/errors still show.
-- Download status is logged to console on each status update.
-- The “Max downloads running” log is throttled.
-
-Testing
-- Test suite lives in `tests/`.
-- Preferred runner is `python3 -m pytest`.
-- Install test dependencies with `python3 -m pip install -r telegram-downloader/requirements-dev.txt`.
-- The pytest suite uses isolated imports/stubs for bot modules, so it does not need real Telegram credentials to exercise parsing/retry logic.
-
-Notes
-- Python target is 3.14 in Docker.
-- Pyrogram import requires an event loop setup in `telegram-downloader/bot/__init__.py`.
-- Avoid committing secrets from `.env` or `docker-compose.yml`.
+Note
+- I test non usano la rete né credenziali vere: `GOWORK=off go test -race ./...`.
+- Un secondo processo con lo stesso `BOT_TOKEN` riceve gli stessi messaggi: non avviarlo accanto a quello in produzione.
+- `rhapso-ui` è privato e questo repo è pubblico: `vendor/` resta fuori da git.
+- Non salvare mai in git `.env` o `docker-compose.yml`.

@@ -1,22 +1,18 @@
-version: '3'
 services:
   telegram-downloader:
-    build:
-      context: ./telegram-downloader
-      dockerfile: ../Dockerfile
+    build: .
     image: telegram-downloader
     container_name: telegram-downloader
+    env_file: .env
+    environment:
+      TZ: Europe/Rome
+    ports:
+      - "8080:8080"
     volumes:
       - ./db:/db
       - ./data:/data
-    #environment:
-    #  - TELEGRAM_API_ID=
-    #  - TELEGRAM_API_HASH=
-    #  - BOT_TOKEN=
-    #  - ADMINS=@username1 @username2
-    #  - ALLOW_ROOT_FOLDER=False
-    #  - DOWNLOAD_FOLDER=/data
-    restart: "no"
+    restart: unless-stopped
+    stop_grace_period: 30s
     logging:
       driver: local
       options:

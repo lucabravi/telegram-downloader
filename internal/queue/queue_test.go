@@ -1,0 +1,225 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/lucabravi/telegram-downloader/internal/fetch"
+	"github.com/lucabravi/telegram-downloader/internal/folders"
+	"github.com/lucabravi/telegram-downloader/internal/store"
+)
+
+type fixture struct {
+	*Queue
+	data   *store.Store
+	root   folders.Root
+	mu     sync.Mutex
+	events []Event
+}
+
+var errTemporary = errors.New("temporaneo")
+
+func newFixture(t *testing.T, workers, attempts int, attempt func(d store.Download, part string) Attempt) *fixture {
+	t.Helper()
+	root, err := folders.New(filepath.Join(t.TempDir(), "dati"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { data.Close() })
+	f := &fixture{data: data, root: root}
+	sources := map[store.Source]Source{store.Telegram: {Prepare: attempt, Attempts: attempts, Retryable: func(err error) bool { return errors.Is(err, errTemporary) }}}
+	f.Queue = New(data, root, sources, workers, func(e Event) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.events = append(f.events, e)
+	})
+	f.delay = time.Millisecond
+	return f
+}
+
+func (f *fixture) add(t *testing.T, path string) store.Download {
+	t.Helper()
+	d, err := f.Add(t.Context(), store.Download{ChatID: 1, Source: store.Telegram, Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func (f *fixture) start(t *testing.T) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.Run(ctx); close(done) }()
+	stop = sync.OnceFunc(func() { cancel(); <-done })
+	t.Cleanup(stop)
+	return stop
+}
+
+func (f *fixture) state(t *testing.T, id int64, want store.State) store.Download {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		d, err := f.data.Get(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.State == want {
+			return d
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stato %s, atteso %s (%s)", d.State, want, d.Error)
+		}
+	}
+}
+
+func write(text string) func(store.Download, string) Attempt {
+	return func(_ store.Download, part string) Attempt {
+		return func(_ context.Context, p *fetch.Progress) error {
+			p.SetReceived(int64(len(text)))
+			return os.WriteFile(part, []byte(text), 0o644)
+		}
+	}
+}
+
+func block(store.Download, string) Attempt {
+	return func(ctx context.Context, _ *fetch.Progress) error { <-ctx.Done(); return ctx.Err() }
+}
+
+func TestCompletesAndRefusesDuplicates(t *testing.T) {
+	f := newFixture(t, 2, 1, write("ciao"))
+	d := f.add(t, "A/b.mkv")
+	if _, err := f.Add(t.Context(), store.Download{Source: store.Telegram, Path: "A/b.mkv"}); !errors.Is(err, ErrQueued) {
+		t.Fatal(err)
+	}
+	f.start(t)
+	done := f.state(t, d.ID, store.Completed)
+	if done.Size != 4 || done.FinishedAt.IsZero() || !f.root.Exists("A/b.mkv") || f.root.Exists("A/b.mkv.part") {
+		t.Fatalf("%+v", done)
+	}
+	if _, err := f.Add(t.Context(), store.Download{Source: store.Telegram, Path: "A/b.mkv"}); !errors.Is(err, ErrExists) {
+		t.Fatal(err)
+	}
+	if _, err := f.Add(t.Context(), store.Download{Source: "altro", Path: "x"}); err == nil {
+		t.Fatal("atteso un errore")
+	}
+	escape := f.add(t, "../fuori")
+	f.state(t, escape.ID, store.Failed)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.events[0].Kind != Started || f.events[1].Kind != Finished || f.events[1].Download.State != store.Completed {
+		t.Fatalf("%+v", f.events)
+	}
+}
+
+func TestRetries(t *testing.T) {
+	calls := 0
+	f := newFixture(t, 1, 0, func(_ store.Download, part string) Attempt {
+		return func(ctx context.Context, p *fetch.Progress) error {
+			if calls++; calls <= 10 {
+				return errTemporary
+			}
+			return write("x")(store.Download{}, part)(ctx, p)
+		}
+	})
+	d := f.add(t, "a")
+	f.start(t)
+	f.state(t, d.ID, store.Completed)
+	if calls != 11 {
+		t.Fatal(calls)
+	}
+}
+
+func TestGivesUpAndRetriesOnRequest(t *testing.T) {
+	calls, fail := 0, true
+	f := newFixture(t, 1, 3, func(_ store.Download, part string) Attempt {
+		return func(ctx context.Context, p *fetch.Progress) error {
+			if calls++; fail {
+				os.WriteFile(part, nil, 0o644)
+				return errTemporary
+			}
+			return write("x")(store.Download{}, part)(ctx, p)
+		}
+	})
+	d := f.add(t, "a")
+	f.start(t)
+	if failed := f.state(t, d.ID, store.Failed); failed.Error != "temporaneo" || calls != 3 || f.root.Exists("a.part") {
+		t.Fatalf("%+v %d", failed, calls)
+	}
+	fail = false
+	if err := f.Retry(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if again := f.state(t, d.ID, store.Completed); again.Error != "" {
+		t.Fatalf("%+v", again)
+	}
+	if err := f.Retry(t.Context(), d.ID); !errors.Is(err, ErrNotEnded) {
+		t.Fatal(err)
+	}
+	if err := f.Retry(t.Context(), 99); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func TestStop(t *testing.T) {
+	f := newFixture(t, 1, 0, block)
+	running, waiting := f.add(t, "a"), f.add(t, "b")
+	f.start(t)
+	f.state(t, running.ID, store.Running)
+	if f.Pending(1) != 2 || f.Pending(2) != 0 {
+		t.Fatal(f.Pending(1))
+	}
+	if err := f.Stop(t.Context(), waiting.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.state(t, waiting.ID, store.Stopped)
+	if err := f.Stop(t.Context(), running.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.state(t, running.ID, store.Stopped)
+	if err := f.Stop(t.Context(), running.ID); !errors.Is(err, ErrNotActive) {
+		t.Fatal(err)
+	}
+}
+
+func TestResumesAfterRestart(t *testing.T) {
+	f := newFixture(t, 1, 0, block)
+	a, b := f.add(t, "a"), f.add(t, "b")
+	stop := f.start(t)
+	f.state(t, a.ID, store.Running)
+	stop()
+	f.state(t, a.ID, store.Running)
+	again := New(f.data, f.root, map[store.Source]Source{store.Telegram: {Prepare: write("x"), Retryable: func(error) bool { return false }}}, 1, func(Event) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { again.Run(ctx); close(done) }()
+	f.state(t, a.ID, store.Completed)
+	f.state(t, b.ID, store.Completed)
+	cancel()
+	<-done
+}
+
+func TestSpeed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := &Queue{running: map[int64]*job{}}
+		j := &job{since: time.Now()}
+		q.running[1] = j
+		for range 20 {
+			time.Sleep(time.Second)
+			j.progress.Add(1000)
+			q.measure()
+		}
+		active, _ := q.Snapshot()
+		if active[0].Speed != 1000 || active[0].Average != 1000 {
+			t.Fatalf("%+v", active[0])
+		}
+	})
+}

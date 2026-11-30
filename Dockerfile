@@ -1,11 +1,16 @@
-FROM python:3.14-alpine
-COPY ./telegram-downloader/requirements.txt /src/
+FROM golang:1.27-alpine AS build
 WORKDIR /src
-RUN apk add --no-cache ffmpeg gcc musl-dev linux-headers python3-dev \
-    && python3 -m pip install --no-cache-dir -r requirements.txt \
-    && rm -rf /root/.cache/pip \
-    && apk del gcc musl-dev linux-headers python3-dev \
-    && apk cache clean
-COPY ./telegram-downloader/ /src
-RUN mkdir -p /db
-CMD ["python3", "-m", "bot"]
+COPY . .
+# rhapso-ui è in un repo privato: vendor/ va preparata prima della build (vedi README).
+RUN CGO_ENABLED=0 GOWORK=off go build -mod=vendor -trimpath -ldflags="-s -w" -o /telegram-downloader .
+
+FROM alpine:3.22
+RUN apk add --no-cache ffmpeg tzdata ca-certificates && mkdir -p /db /data
+COPY --from=build /telegram-downloader /usr/local/bin/telegram-downloader
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:${WEB_PORT:-8080}/health" >/dev/null || exit 1
+
+CMD ["telegram-downloader"]

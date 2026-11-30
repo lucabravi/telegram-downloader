@@ -1,8 +1,0 @@
-aiosqlite
-psutil
-pyrogram
-python-dotenv
-requests
-sqlalchemy
-tgcrypto
-cloudscraper

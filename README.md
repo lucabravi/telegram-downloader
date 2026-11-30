@@ -1,120 +1,48 @@
-[Pyrogram Framework]: <https://github.com/pyrogram/pyrogram>
-[My Telegram]: <https://my.telegram.org>
-[BotFather]: <https://t.me/BotFather>
-
-
 # Telegram downloader
 
-This is a *simple* bot to download telegram files directly to your own server
-without needing to keep telegram open or using telegram-cli, this uses Telegram's
-MTProto protocol to download files up to 4GB using the [Pyrogram Framework].
+Bot Telegram, scritto in Go, che salva sul server i file ricevuti e le serie di AnimeUnity e StreamingCommunity. Una pagina web mostra i download in corso, la coda e lo storico, per data o per cartella.
 
-## Setup
+## Come funziona
 
-To setup this bot on your own server you'll need a Telegram API ID/Hash, it can be
-created at [My Telegram] website, do this before continue
+- Solo gli utenti elencati in `ADMINS` possono usare il bot.
+- Ogni chat ha la sua cartella, che non può uscire da `DOWNLOAD_FOLDER`.
+- Un indirizzo `/anime/<id>-<nome>` di AnimeUnity mette in coda gli episodi in `Anime/Season XX`; uno `/it/titles/...` o `/it/watch/<id>` di StreamingCommunity mette in coda tutte le stagioni.
+- La coda è nel database: dopo un riavvio i download riprendono.
+- Un file arriva al suo posto solo quando è completo; prima ha l'estensione `.part`.
+- I messaggi ricevuti mentre il bot era spento vengono recuperati.
+- La pagina web non ha accesso protetto: va tenuta su una rete fidata.
 
-If you want to run this bot on a docker server follow [Environment variables](#Environment%20variables)
-guide and then [Docker run](#Docker%20run) guide.
+Lo storico comincia dal primo avvio della versione in Go: prima i download non venivano registrati.
 
-## Install dependencies
+## Variabili d'ambiente
 
-To install all needed dependencies use pip:
+| Nome | Predefinito | Uso |
+| --- | --- | --- |
+| `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | obbligatorie | da <https://my.telegram.org> |
+| `BOT_TOKEN` | obbligatoria | da [BotFather](https://t.me/BotFather) |
+| `ADMINS` | nessuno | amministratori, separati da spazi |
+| `DOWNLOAD_FOLDER` | `/data` | cartella dei download |
+| `DATABASE_PATH` | `/db/database_file.db` | database; accanto ci sono i file della sessione Telegram |
+| `ALLOW_ROOT_FOLDER` | `False` | consente di scaricare nella cartella principale |
+| `DOWNLOAD_WORKERS` | `3` | download contemporanei |
+| `WEB_PORT` | `8080` | porta della pagina web |
+| `FFMPEG_PATH` | `ffmpeg` | programma FFmpeg |
+| `MANGA_API_URL` | nessuno | indirizzo interno di RhapsoManga, per l'aspetto condiviso |
+| `SUITE_APPS` | nessuno | app della barra laterale, in JSON |
+
+## Avvio
+
+La grafica è nel repo privato `rhapso-ui`; `vendor/` va preparata prima della build e non va pubblicata.
 
 ```bash
-python3 -m pip install -r ./telegram-downloader/requirements.txt
+GOWORK=off GOPRIVATE=github.com/lucabravi go mod vendor
+cp .env.example .env
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d --build
 ```
 
-If you have any issue, try to install build-essentials in your system, the `psutil`
-lib sometimes needs to be builded locally.
-
-## Environment variables
-
-Observation: *This bot supports dot files (`.env`)*
-
-Now that you've your own ID/Hash it has be passed to `TELEGRAM_API_ID` and
-`TELEGRAM_API_HASH` environment variables, you also need to set the bot token(create
-one [here][BotFather]) as `BOT_TOKEN`
-
-The default download folder is `/data`, if you want to set another location define that
-as `DOWNLOAD_FOLDER`
-
-You also need to set the bot administrator list using `ADMINS`, use spaces to separate
-everyone.
-
-The SQLite database is stored at `/db/database_file.db`, so make sure `/db` is a writable
-volume when using Docker.
-
-## How it works
-
-- Commands are restricted to users listed in `ADMINS`.
-- A virtual filesystem is rooted at `DOWNLOAD_FOLDER` to prevent escaping the download root.
-- Downloads are queued and processed up to the configured concurrency.
-- Each download updates a single “origin” message on start/finish.
-- A single status message per chat summarizes all active downloads.
-- AnimeUnity series URLs are supported: send an AnimeUnity `/anime/<id>-<slug>` URL to queue episode downloads into automatic `Anime/Season XX` subfolders.
-- StreamingCommunity title and watch URLs are supported: send a `/it/titles/...` or `/it/watch/<id>` URL to queue all available seasons into `Season XX` subfolders.
-- The Docker image includes FFmpeg for StreamingCommunity HLS downloads.
-
-## Rate limiting
-
-Telegram rate limits are handled by a shared limiter:
-- Local throttling at ~3 messages/second.
-- FloodWaits are honored without blocking downloads.
-- “Must-send” replies are queued and delivered later if needed.
-
-## Logging
-
-- Download status is printed to console when it updates.
-
-## Running
-
-To run this bot it has to be started as a module, to this use `-m` flag:
+## Test
 
 ```bash
-cd telegram-downloader
-python3 -m bot
-```
-
-When you wanna stop the bot, press CTRL+\\
-
-## Docker run
-
-This bot is so simple that you only need to set some environment variables and mount a
-folder inside the container to keep your downloads, for this, use this command replacing
-values with your own:
-
-```bash
-# Build a docker image to your own server (Dockerfile in repo root)
-docker build -t telegram-downloader -f Dockerfile ./telegram-downloader
-
-# Now run this
-docker run -d \
-    -v /home/$USER/TelegramDB:/db \
-    -v /home/$USER/Telegram:/data \
-    -e TELEGRAM_API_ID=123456 \
-    -e TELEGRAM_API_HASH="yourTelegramAPIHash" \
-    -e BOT_TOKEN="yourBotToken" \
-    -e ADMINS="@yourTelegramUsername" \
-    telegram-downloader
-```
-
-## Docker compose run
-
-With docker compose it is even easier to run this bot, just enter you env variables on docker-compose.yml and run
-
-```bash
-docker compose build && docker compose up
-```
-
-To start the service in deatched mode
-
-```bash
-docker compose build && docker compose up -d
-```
-
-
-To stop the service
-```bash
-docker compose down
+GOWORK=off go vet ./... && GOWORK=off go test -race ./...
 ```
