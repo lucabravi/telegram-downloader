@@ -185,6 +185,12 @@ func (s *Store) Save(ctx context.Context, d Download) error {
 	return err
 }
 
+// Delete toglie un download.
+func (s *Store) Delete(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM download WHERE id = ?`, id)
+	return err
+}
+
 // SetNotice collega al download il messaggio del bot.
 func (s *Store) SetNotice(ctx context.Context, id int64, noticeID int) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE download SET notice_id = ? WHERE id = ?`, noticeID, id)

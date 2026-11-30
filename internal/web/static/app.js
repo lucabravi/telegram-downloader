@@ -49,9 +49,10 @@ export function alertMessage(text) {
   document.getElementById("alerts").replaceChildren(box);
 }
 
-// Un pulsante che esegue un'azione su un download.
-export function action(id, name, label, icon, style, done) {
+// Un pulsante che esegue un'azione su un download, chiedendo conferma se c'è una domanda.
+export function action(id, name, label, icon, style, done, question = "") {
   const button = element("button", {type: "button", class: `btn btn-sm ${style}`, onclick: async () => {
+    if (question && !confirm(question)) return;
     button.disabled = true;
     try {
       await request(`/api/downloads/${id}/${name}`, {method: "POST"});

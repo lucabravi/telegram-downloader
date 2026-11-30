@@ -31,6 +31,7 @@ type Queue interface {
 	Snapshot() (active, waiting []queue.Item)
 	Stop(ctx context.Context, id int64) error
 	Retry(ctx context.Context, id int64) error
+	Delete(ctx context.Context, id int64) error
 }
 
 // Options sono le parti che compongono l'app.
@@ -87,6 +88,7 @@ func NewHandler(options Options) (http.Handler, error) {
 	mux.HandleFunc("GET /api/folders", s.folders)
 	mux.HandleFunc("POST /api/downloads/{id}/stop", s.change(func(ctx context.Context, id int64) error { return s.Queue.Stop(ctx, id) }))
 	mux.HandleFunc("POST /api/downloads/{id}/retry", s.change(func(ctx context.Context, id int64) error { return s.Queue.Retry(ctx, id) }))
+	mux.HandleFunc("POST /api/downloads/{id}/delete", s.change(func(ctx context.Context, id int64) error { return s.Queue.Delete(ctx, id) }))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.Store.Ping(r.Context()); err != nil {
 			writeError(w, err)
@@ -244,7 +246,7 @@ func writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, queue.ErrNotFound):
 		code, message = http.StatusNotFound, "Download non trovato."
-	case errors.Is(err, queue.ErrNotActive), errors.Is(err, queue.ErrNotEnded), errors.Is(err, queue.ErrExists), errors.Is(err, queue.ErrQueued):
+	case errors.Is(err, queue.ErrNotActive), errors.Is(err, queue.ErrNotEnded), errors.Is(err, queue.ErrNotStopped), errors.Is(err, queue.ErrExists), errors.Is(err, queue.ErrQueued):
 		code, message = http.StatusConflict, "Non si può: "+err.Error()+"."
 	case errors.Is(err, context.Canceled):
 		return

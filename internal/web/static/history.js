@@ -18,7 +18,9 @@ const badge = (item) => {
   const [style, label] = states[item.state] || ["", item.state];
   return element("span", {class: `status ${item.missing ? "" : style}`}, item.missing ? "Non più presente" : label);
 };
-const retry = (item) => item.state === "completed" ? "" : action(item.id, "retry", "Riprova", "bi-arrow-repeat", "btn-soft", load);
+const actions = (item) => item.state === "completed" ? "" : element("div", {class: "row-actions"},
+  action(item.id, "retry", "Riprova", "bi-arrow-repeat", "btn-soft", load),
+  item.state === "stopped" ? action(item.id, "delete", "Cancella", "bi-trash", "btn-outline-danger", load, "Cancellare questo download dalla cronologia?") : "");
 const filters = () => new URLSearchParams([...new FormData(form)].filter(([, value]) => value));
 
 function row(item) {
@@ -29,7 +31,7 @@ function row(item) {
     element("td", {"data-label": "Dimensione"}, item.size ? bytes(item.size) : "n/d"),
     element("td", {"data-label": "Concluso"}, moment(item.finished)),
     element("td", {"data-label": "Durata"}, item.started ? duration(item.finished - item.started) : "–"),
-    element("td", {class: "cell-action"}, retry(item)));
+    element("td", {class: "cell-action"}, actions(item)));
 }
 
 // Da elenco di percorsi ad albero: ogni cartella somma le sue sottocartelle.
@@ -66,7 +68,7 @@ function filesOf(node) {
       const result = await request(`/api/history?${query}`);
       list.append(...result.items.map((item) => element("div", {class: "tree-file"},
         element("div", {class: "tree-name"}, item.path.slice(item.path.lastIndexOf("/") + 1), item.error ? element("small", {class: "cell-note"}, item.error) : ""),
-        element("span", {class: "tree-info"}, `${item.size ? `${bytes(item.size)} · ` : ""}${moment(item.finished)}`), badge(item), retry(item))));
+        element("span", {class: "tree-info"}, `${item.size ? `${bytes(item.size)} · ` : ""}${moment(item.finished)}`), badge(item), actions(item))));
       next += 1;
       more.hidden = next > result.pages;
     } catch (error) {

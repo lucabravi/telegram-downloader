@@ -188,6 +188,18 @@ func TestStop(t *testing.T) {
 	if err := f.Stop(t.Context(), running.ID); !errors.Is(err, ErrNotActive) {
 		t.Fatal(err)
 	}
+	// Solo un download fermato si cancella.
+	other := f.add(t, "c")
+	f.state(t, other.ID, store.Running)
+	if err := f.Delete(t.Context(), other.ID); !errors.Is(err, ErrNotStopped) {
+		t.Fatal(err)
+	}
+	if err := f.Delete(t.Context(), waiting.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Delete(t.Context(), waiting.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
 }
 
 func TestResumesAfterRestart(t *testing.T) {
@@ -222,4 +234,28 @@ func TestSpeed(t *testing.T) {
 			t.Fatalf("%+v", active[0])
 		}
 	})
+}
+
+func TestStopRemovesNewFolders(t *testing.T) {
+	f := newFixture(t, 2, 0, block)
+	if _, err := f.root.Make("", "Mia"); err != nil {
+		t.Fatal(err)
+	}
+	first, second, mine := f.add(t, "Serie/S1/a"), f.add(t, "Serie/S1/b"), f.add(t, "Mia/c")
+	f.start(t)
+	f.state(t, first.ID, store.Running)
+	f.state(t, second.ID, store.Running)
+	for _, d := range []store.Download{first, second, mine} {
+		f.state(t, d.ID, store.Running)
+		if err := f.Stop(t.Context(), d.ID); err != nil {
+			t.Fatal(err)
+		}
+		f.state(t, d.ID, store.Stopped)
+		if d.ID == first.ID && !f.root.Exists("Serie/S1") {
+			t.Fatal("la cartella serve ancora")
+		}
+	}
+	if !f.root.Exists("Mia") {
+		t.Fatal("tolta una cartella non creata dal download")
+	}
 }

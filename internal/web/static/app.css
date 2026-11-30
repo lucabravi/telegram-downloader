@@ -14,6 +14,7 @@
 .empty-state strong { color: var(--bs-body-color); }
 .file-name { min-width: 0; overflow-wrap: anywhere; }
 .file-name strong { display: block; }
+.row-actions { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: .4rem; }
 .file-name small, .cell-note { display: block; margin-top: .2rem; color: var(--bs-secondary-color); font-size: .76rem; overflow-wrap: anywhere; }
 
 /* ---------- Attività ---------- */
@@ -81,5 +82,5 @@
   .tree-file .tree-name { flex-basis: 100%; }
   .tree-info { text-align: left; }
   .tree summary .tree-info { flex-basis: 100%; padding-left: 2.6rem; }
-  .tree-file .btn { margin-left: auto; }
+  .tree-file .row-actions { margin-left: auto; }
 }

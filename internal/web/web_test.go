@@ -23,6 +23,7 @@ func (f *fakeQueue) Snapshot() (active, waiting []queue.Item) {
 	return []queue.Item{{Download: store.Download{ID: 1, Path: "a", Payload: store.Payload{URL: "https://segreto"}}, Received: 5, Total: 10, Percent: 50, Speed: 7, LastErr: "boh"}}, nil
 }
 func (f *fakeQueue) Stop(_ context.Context, id int64) error { f.stopped = id; return nil }
+func (f *fakeQueue) Delete(context.Context, int64) error    { return queue.ErrNotStopped }
 func (f *fakeQueue) Retry(_ context.Context, id int64) error {
 	if f.retried = id; id == 404 {
 		return queue.ErrNotFound
@@ -96,6 +97,7 @@ func TestPagesAndAPI(t *testing.T) {
 	}
 	call(http.MethodPost, "/api/downloads/12/stop", 204)
 	call(http.MethodPost, "/api/downloads/12/retry", 409)
+	call(http.MethodPost, "/api/downloads/12/delete", 409)
 	call(http.MethodPost, "/api/downloads/404/retry", 404)
 	call(http.MethodPost, "/api/downloads/x/stop", 404)
 	call(http.MethodPost, "/api/downloads/13/stop", 403, "Sec-Fetch-Site", "cross-site")

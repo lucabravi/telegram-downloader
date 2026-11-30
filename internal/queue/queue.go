@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,11 +24,12 @@ const partSuffix = ".part"
 
 // Errori di Add, Stop e Retry.
 var (
-	ErrExists    = errors.New("esiste già un file con lo stesso nome")
-	ErrQueued    = errors.New("è già in coda")
-	ErrNotFound  = errors.New("download non trovato")
-	ErrNotActive = errors.New("il download non è in corso né in coda")
-	ErrNotEnded  = errors.New("si può ripetere solo un download fallito o fermato")
+	ErrExists     = errors.New("esiste già un file con lo stesso nome")
+	ErrQueued     = errors.New("è già in coda")
+	ErrNotFound   = errors.New("download non trovato")
+	ErrNotActive  = errors.New("il download non è in corso né in coda")
+	ErrNotEnded   = errors.New("si può ripetere solo un download fallito o fermato")
+	ErrNotStopped = errors.New("il download non è fermato")
 )
 
 // Attempt è un tentativo di scaricare il file. Può essere ripetuto.
@@ -177,6 +179,22 @@ func (q *Queue) Retry(ctx context.Context, id int64) error {
 	return nil
 }
 
+// Delete toglie dalla cronologia un download fermato.
+func (q *Queue) Delete(ctx context.Context, id int64) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	d, err := q.store.Get(ctx, id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrNotFound
+	case err != nil:
+		return err
+	case d.State != store.Stopped:
+		return ErrNotStopped
+	}
+	return q.store.Delete(ctx, id)
+}
+
 // Stop ferma un download in corso o lo toglie dalla coda.
 func (q *Queue) Stop(ctx context.Context, id int64) error {
 	q.mu.Lock()
@@ -317,22 +335,52 @@ func (q *Queue) download(ctx context.Context, j *job) error {
 	if usage, err := q.root.Usage(); err == nil && d.Size > usage.Free {
 		return errors.New("spazio su disco insufficiente")
 	}
+	created := missing(filepath.Dir(final))
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 		return err
 	}
 	part := final + partSuffix
-	if err := os.Remove(part); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	err = os.Remove(part)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		err = q.attempts(ctx, j, part)
 	}
-	if err := q.attempts(ctx, j, part); err != nil {
-		os.Remove(part)
-		return err
+	if err == nil && q.root.Exists(d.Path) {
+		err = ErrExists
 	}
-	if q.root.Exists(d.Path) {
-		os.Remove(part)
-		return ErrExists
+	if err == nil {
+		return os.Rename(part, final)
 	}
-	return os.Rename(part, final)
+	os.Remove(part)
+	q.removeFolders(d.ID, created)
+	return err
+}
+
+// missing elenca le cartelle da creare per un percorso, dalla più interna.
+func missing(dir string) (dirs []string) {
+	for {
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) || dir == filepath.Dir(dir) {
+			return dirs
+		}
+		dirs = append(dirs, dir)
+		dir = filepath.Dir(dir)
+	}
+}
+
+// removeFolders toglie le cartelle create per un download non riuscito, se sono vuote e non
+// servono a un altro download in corso.
+func (q *Queue) removeFolders(id int64, dirs []string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, dir := range dirs {
+		for other, job := range q.running {
+			if path, err := q.root.Abs(job.download.Path); other != id && err == nil && strings.HasPrefix(path, dir+string(filepath.Separator)) {
+				return
+			}
+		}
+		if os.Remove(dir) != nil {
+			return
+		}
+	}
 }
 
 func (q *Queue) attempts(ctx context.Context, j *job, part string) error {

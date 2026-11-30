@@ -3,6 +3,7 @@ package bot
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -614,6 +615,9 @@ func (b *Bot) Notify(e queue.Event) {
 func (b *Bot) refresh(id int64) {
 	b.out.add(fmt.Sprintf("notice %d", id), func(ctx context.Context) error {
 		d, err := b.store.Get(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // cancellato dalla cronologia
+		}
 		if err != nil || d.Source != store.Telegram {
 			return err
 		}
