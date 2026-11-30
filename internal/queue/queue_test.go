@@ -3,9 +3,11 @@ package queue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -314,4 +316,84 @@ func TestRename(t *testing.T) {
 	if _, err := f.Rename(t.Context(), "anime/Nuovo nome", "X"); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)
 	}
+}
+
+func TestResumableKeepsPartOnShutdown(t *testing.T) {
+	f := newFixture(t, 1, 0, block)
+	var found []string
+	source := f.sources[store.Telegram]
+	source.Resumable = true
+	source.Prepare = func(_ store.Download, part string) Attempt {
+		return func(ctx context.Context, _ *fetch.Progress) error {
+			old, _ := os.ReadFile(part)
+			found = append(found, string(old))
+			os.WriteFile(part, []byte("metà"), 0o644)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	f.sources[store.Telegram] = source
+	auto(t, f.store, "Serie")
+	d, waiting := f.add(t, "Serie/a"), f.add(t, "Serie/b")
+	part := func(d store.Download) string { return fmt.Sprintf("%s.%d.part", d.Path, d.ID) }
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- f.Run(ctx) }()
+	f.state(t, d.ID, store.Running)
+	for !f.root.Exists(part(d)) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !f.root.Exists(part(d)) {
+		t.Fatal("file parziale tolto allo spegnimento")
+	}
+	again := New(f.store, f.root, f.sources, 1, func(Event) {})
+	// Fermato mentre aspetta, il suo file parziale va tolto.
+	absolute, _ := f.root.Abs(part(waiting))
+	os.WriteFile(absolute, []byte("x"), 0o644)
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	go func() { done <- again.Run(ctx) }()
+	for {
+		if active, _ := again.Snapshot(); len(active) == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := again.Stop(t.Context(), waiting.ID); err != nil || f.root.Exists(part(waiting)) {
+		t.Fatal("file parziale rimasto", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := again.Stop(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.state(t, d.ID, store.Stopped)
+	cancel()
+	<-done
+	if !slices.Equal(found, []string{"", "metà"}) || f.root.Exists(part(d)) || f.root.Exists("Serie") {
+		t.Fatalf("%q", found)
+	}
+}
+
+func TestSpaceCountsOtherDownloads(t *testing.T) {
+	f := newFixture(t, 3, 0, block)
+	f.available = func() (int64, error) { return 100, nil }
+	add := func(path string, size int64) store.Download {
+		d, err := f.Add(t.Context(), store.Download{Source: store.Telegram, Path: path, Size: size})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	first := add("a", 60)
+	f.start(t)
+	f.state(t, first.ID, store.Running)
+	time.Sleep(50 * time.Millisecond)
+	if got := f.state(t, add("b", 50).ID, store.Failed); got.Error != ErrSpace.Error() {
+		t.Fatal(got.Error)
+	}
+	f.state(t, add("c", 40).ID, store.Running)
 }

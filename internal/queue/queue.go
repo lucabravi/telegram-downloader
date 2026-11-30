@@ -34,6 +34,7 @@ var (
 	ErrBusy       = errors.New("nella cartella c'è un download in corso")
 	ErrName       = errors.New("il nome della cartella non è valido")
 	ErrTaken      = errors.New("esiste già una cartella con quel nome")
+	ErrSpace      = errors.New("spazio su disco insufficiente")
 	ErrNotStopped = errors.New("il download non è fermato")
 )
 
@@ -47,6 +48,8 @@ type Source struct {
 	// Attempts è il numero massimo di tentativi, 0 per non smettere mai.
 	Attempts  int
 	Retryable func(error) bool
+	// Resumable indica che il tentativo continua da quello che trova in part, anche dopo un riavvio.
+	Resumable bool
 }
 
 // Kind distingue gli eventi.
@@ -82,6 +85,8 @@ type job struct {
 	progress fetch.Progress
 	cancel   context.CancelFunc
 	stopped  bool
+	reserved bool  // il suo spazio è già stato assegnato
+	present  int64 // byte che erano già sul disco
 
 	previous int64
 	base     int64 // byte già presenti quando è iniziato il tentativo
@@ -100,6 +105,8 @@ type Queue struct {
 	workers int
 	notify  func(Event)
 	delay   time.Duration
+	// available è lo spazio libero sul disco.
+	available func() (int64, error)
 
 	mu      sync.Mutex
 	ctx     context.Context
@@ -110,7 +117,11 @@ type Queue struct {
 
 // New crea la coda; notify viene chiamata a ogni cambiamento e non deve bloccare.
 func New(data *store.Store, root folders.Root, sources map[store.Source]Source, workers int, notify func(Event)) *Queue {
-	return &Queue{store: data, root: root, sources: sources, workers: max(1, workers), notify: notify, delay: 5 * time.Second, running: map[int64]*job{}}
+	available := func() (int64, error) {
+		usage, err := root.Usage()
+		return usage.Free, err
+	}
+	return &Queue{store: data, root: root, sources: sources, workers: max(1, workers), notify: notify, delay: 5 * time.Second, available: available, running: map[int64]*job{}}
 }
 
 // Run riprende i download salvati e lavora finché il contesto non finisce. I download interrotti
@@ -219,6 +230,12 @@ func (q *Queue) Stop(ctx context.Context, id int64) error {
 		return err
 	}
 	q.waiting = slices.Delete(q.waiting, index, index+1)
+	// Un download interrotto da un riavvio può avere già un file parziale.
+	if final, err := q.root.Abs(d.Path); err == nil && q.sources[d.Source].Resumable {
+		if err := os.Remove(q.partOf(d, final)); err == nil {
+			q.removeFolders(d)
+		}
+	}
 	q.notify(Event{Kind: Finished, Download: d})
 	return nil
 }
@@ -337,14 +354,17 @@ func (q *Queue) download(ctx context.Context, j *job) error {
 	if q.root.Exists(d.Path) {
 		return ErrExists
 	}
-	if usage, err := q.root.Usage(); err == nil && d.Size > usage.Free {
-		return errors.New("spazio su disco insufficiente")
+	resumable, part := q.sources[d.Source].Resumable, q.partOf(d, final)
+	if err := q.reserve(j, part); err != nil {
+		os.Remove(part)
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 		return err
 	}
-	part := final + partSuffix
-	err = os.Remove(part)
+	if !resumable {
+		err = os.Remove(part)
+	}
 	if err == nil || errors.Is(err, fs.ErrNotExist) {
 		err = q.attempts(ctx, j, part)
 	}
@@ -354,17 +374,64 @@ func (q *Queue) download(ctx context.Context, j *job) error {
 	if err == nil {
 		return os.Rename(part, final)
 	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	// Allo spegnimento il file parziale resta, per continuare al prossimo avvio.
+	if resumable && q.ctx.Err() != nil && !j.stopped {
+		return err
+	}
 	os.Remove(part)
 	q.removeFolders(d)
 	return err
 }
 
-// removeFolders toglie le cartelle create dal bot che un download non riuscito lascia vuote, se
-// non servono a un altro in corso.
-func (q *Queue) removeFolders(d store.Download) {
+// partOf è il file in cui si scarica. Chi si può riprendere ha un nome solo suo.
+func (q *Queue) partOf(d store.Download, final string) string {
+	if q.sources[d.Source].Resumable {
+		return fmt.Sprintf("%s.%d%s", final, d.ID, partSuffix)
+	}
+	return final + partSuffix
+}
+
+// reserve verifica che il file stia sul disco insieme a ciò che manca agli altri in corso. Vale
+// solo per le dimensioni note.
+func (q *Queue) reserve(j *job, part string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	auto, err := q.store.AutoFolders(context.WithoutCancel(q.ctx))
+	if q.sources[j.download.Source].Resumable {
+		if info, err := os.Stat(part); err == nil {
+			j.present = info.Size()
+			// La velocità non conta ciò che c'era già.
+			j.base, j.previous = j.present, j.present
+		}
+	}
+	free, err := q.available()
+	if err != nil {
+		return nil
+	}
+	needed := j.missing()
+	for _, other := range q.running {
+		if other.reserved {
+			needed += other.missing()
+		}
+	}
+	if j.download.Size > 0 && needed > free {
+		return ErrSpace
+	}
+	j.reserved = true
+	return nil
+}
+
+// missing è quanto resta da scrivere, per quel che se ne sa.
+func (j *job) missing() int64 {
+	received, _, _ := j.progress.Read()
+	return max(0, j.download.Size-max(received, j.present))
+}
+
+// removeFolders toglie le cartelle create dal bot che un download non riuscito lascia vuote, se
+// non servono a un altro in corso. Va chiamata con q.mu.
+func (q *Queue) removeFolders(d store.Download) {
+	auto, err := q.store.AutoFolders(context.Background())
 	if err != nil {
 		log.Printf("Cartelle create dal bot non lette: %v", err)
 		return

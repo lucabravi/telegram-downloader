@@ -9,7 +9,8 @@ Bot Telegram, scritto in Go, che salva sul server i file ricevuti e le serie di 
 - Un indirizzo `/anime/<id>-<nome>` di AnimeUnity mette in coda gli episodi in `Nome/Season XX`, nella lingua del video indicato; uno `/it/titles/...` o `/it/watch/<id>` di StreamingCommunity mette in coda tutte le stagioni, oppure il film.
 - Con `/autodest` (attivo se non lo si spegne) i collegamenti vanno in `movies`, `series` o `anime`, salvo che la chat sia già in una loro sottocartella.
 - Le cartelle create dal bot si possono rinominare dalla Cronologia: i download successivi usano il nuovo nome.
-- La coda è nel database: dopo un riavvio i download riprendono.
+- La coda è nel database: dopo un riavvio i download riprendono. I file Telegram continuano da dove erano arrivati, rifacendo al massimo 64 MiB; gli altri ricominciano.
+- Un file Telegram parte solo se sta sul disco insieme a ciò che manca agli altri in corso.
 - Un file arriva al suo posto solo quando è completo; prima ha l'estensione `.part`.
 - I messaggi ricevuti mentre il bot era spento vengono recuperati.
 - La pagina web non ha accesso protetto: va tenuta su una rete fidata.

@@ -6,9 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -16,6 +14,7 @@ import (
 
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/message/entity"
 	"github.com/gotd/td/telegram/message/html"
 	"github.com/gotd/td/telegram/message/markup"
@@ -373,7 +372,7 @@ var errGone = errors.New("il messaggio con il file non c'è più su Telegram")
 
 // Source è la sorgente dei file inviati al bot.
 func (c *Client) Source() queue.Source {
-	return queue.Source{Prepare: c.prepare, Attempts: 5, Retryable: func(err error) bool {
+	return queue.Source{Prepare: c.prepare, Attempts: 5, Resumable: true, Retryable: func(err error) bool {
 		return !errors.Is(err, errGone) && fetch.Retryable(err)
 	}}
 }
@@ -393,35 +392,16 @@ func (c *Client) prepare(d store.Download, part string) queue.Attempt {
 		if err != nil {
 			return err
 		}
-		progress.Reset()
-		progress.SetTotal(media.size)
-		file, err := os.Create(part)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		_, err = conn.client.DownloadVia(invoker, media.location).WithThreads(4).WithSize(media.size).
-			WithRefresh(func(ctx context.Context) (tg.InputFileLocationClass, error) {
-				fresh, err := c.media(ctx, conn, d)
-				if err != nil {
-					return nil, err
-				}
-				return fresh.location, nil
-			}).
-			WithProgress(func(done, _ int64) { progress.SetReceived(done) }).
-			Parallel(ctx, file)
-		if err != nil {
-			return err
-		}
-		info, err := file.Stat()
-		if err != nil {
-			return err
-		}
-		if info.Size() != media.size {
-			return fmt.Errorf("ricevuti %d byte su %d", info.Size(), media.size)
-		}
-		progress.SetReceived(media.size)
-		return file.Close()
+		return save(ctx, part, media.size, d.Size, progress, func() *downloader.Builder {
+			return conn.client.DownloadVia(invoker, media.location).
+				WithRefresh(func(ctx context.Context) (tg.InputFileLocationClass, error) {
+					fresh, err := c.media(ctx, conn, d)
+					if err != nil {
+						return nil, err
+					}
+					return fresh.location, nil
+				})
+		})
 	}
 }
 
