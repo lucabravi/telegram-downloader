@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/lucabravi/telegram-downloader/internal/folders"
+	"github.com/lucabravi/telegram-downloader/internal/links"
 	"github.com/lucabravi/telegram-downloader/internal/queue"
-	"github.com/lucabravi/telegram-downloader/internal/source"
 	"github.com/lucabravi/telegram-downloader/internal/store"
 )
 
@@ -79,6 +79,7 @@ type Bot struct {
 	store     *store.Store
 	root      folders.Root
 	queue     Queue
+	links     *links.Links
 	admins    []string
 	allowRoot bool
 	out       *outbox
@@ -111,9 +112,9 @@ func New(data *store.Store, root folders.Root, admins []string, allowRoot bool) 
 	}
 }
 
-// Attach collega Telegram e la coda. Va chiamata prima di ricevere messaggi.
-func (b *Bot) Attach(ctx context.Context, messenger Messenger, q Queue) {
-	b.messenger, b.queue, b.ctx = messenger, q, ctx
+// Attach collega Telegram, la coda e i collegamenti. Va chiamata prima di ricevere messaggi.
+func (b *Bot) Attach(ctx context.Context, messenger Messenger, q Queue, l *links.Links) {
+	b.messenger, b.queue, b.links, b.ctx = messenger, q, l, ctx
 }
 
 // Run invia i messaggi finché il contesto di Attach non finisce.
@@ -214,12 +215,7 @@ func (b *Bot) HandleMessage(ctx context.Context, m Message) {
 		b.addFile(ctx, m, chat)
 		return
 	}
-	// La lettura di una serie può durare minuti: non deve bloccare gli altri messaggi.
-	if address := source.FindAnimeUnity(m.Text); address != "" {
-		b.group.Go(func() { b.addAnimeUnity(b.ctx, m, chat, address) })
-	} else if address := source.FindStreamingCommunity(m.Text); address != "" {
-		b.group.Go(func() { b.addStreamingCommunity(b.ctx, m, chat, address) })
-	}
+	b.addLink(m, chat, false)
 }
 
 const help = `<b>Comandi</b>
@@ -233,8 +229,10 @@ const help = `<b>Comandi</b>
 /autoname · rinomina i file in SxxEyyy
 /autodest · film in movies, serie in series, AnimeUnity in anime
 /multipart · scarica i collegamenti diretti in più parti
+/segui <i>indirizzo</i> · scarica i prossimi episodi di una serie
+/seguite · serie seguite
 
-Invia un file, oppure un indirizzo di AnimeUnity (/anime/…) o StreamingCommunity (/titles/… o /watch/…), serie o film.`
+Invia un file, oppure un indirizzo di AnimeUnity (/anime/…) o StreamingCommunity (/titles/… o /watch/…), serie o film. Per una serie il bot chiede cosa scaricare; si può anche scriverlo dopo l'indirizzo: <code>S02</code>, <code>S01-S03</code>, <code>S02E03-E07</code>, <code>E5</code> o <code>tutto</code>.`
 
 func (b *Bot) command(ctx context.Context, m Message, chat store.Chat) {
 	name, argument, _ := strings.Cut(m.Text, " ")
@@ -301,6 +299,12 @@ func (b *Bot) command(ctx context.Context, m Message, chat store.Chat) {
 		toggle(&chat.AutoDest, "Destinazione automatica: stato")
 	case "multipart":
 		toggle(&chat.Multipart, "Download in più parti: stato")
+	case "segui":
+		if !b.addLink(m, chat, true) {
+			b.reply(m, "Scrivi l'indirizzo di una serie dopo /segui.")
+		}
+	case "seguite":
+		b.listFollows(ctx, m)
 	}
 }
 
@@ -386,6 +390,30 @@ func (b *Bot) HandleCallback(ctx context.Context, c Callback) {
 			done = sentence(err.Error())
 		}
 		answer(done)
+	case "pick":
+		held, choice, _ := strings.Cut(argument, ":")
+		// Ricavare i collegamenti può durare minuti.
+		b.group.Go(func() { b.pick(b.ctx, c.ChatID, held, choice, answer) })
+	case "follow":
+		plan, target, err := b.links.Take(argument, c.ChatID)
+		if err == nil {
+			err = b.links.Follow(ctx, plan, target)
+		}
+		if err != nil {
+			answer(sentence(err.Error()))
+			return
+		}
+		answer("Serie seguita")
+		b.reply(Message{ChatID: c.ChatID}, following(plan))
+	case "unfollow":
+		switch found, err := b.store.Unfollow(ctx, argument); {
+		case err != nil:
+			answer(sentence(err.Error()))
+		case found:
+			answer("Non la seguo più")
+		default:
+			answer("Non era seguita")
+		}
 	case "cd":
 		chat, err := b.store.Chat(ctx, c.ChatID, 0)
 		if err != nil {
@@ -443,7 +471,7 @@ func (b *Bot) destination(ctx context.Context, m Message, chat store.Chat, needF
 		return "", false
 	}
 	if chat.AutoFolder && folders.Clean(m.ForwardedFrom) != "" {
-		made, err := b.autoFolder(ctx, chat.Dir, m.ForwardedFrom)
+		made, err := b.links.AutoFolder(ctx, chat.Dir, m.ForwardedFrom)
 		if err != nil {
 			b.fail(m, err)
 			return "", false
@@ -453,13 +481,6 @@ func (b *Bot) destination(ctx context.Context, m Message, chat store.Chat, needF
 	return chat.Dir, true
 }
 
-// Cartelle dei collegamenti quando la destinazione è automatica.
-const (
-	moviesFolder = "movies"
-	seriesFolder = "series"
-	animeFolder  = "anime"
-)
-
 // typed è la destinazione di un collegamento: quella del suo tipo, o la cartella corrente se ne
 // fa parte o se la destinazione automatica è disattivata.
 func (b *Bot) typed(ctx context.Context, m Message, chat store.Chat, base string) (string, bool) {
@@ -467,20 +488,6 @@ func (b *Bot) typed(ctx context.Context, m Message, chat store.Chat, base string
 		return base, true
 	}
 	return b.destination(ctx, m, chat, false)
-}
-
-// autoFolder sceglie la sottocartella di parent per name, che può essere stata rinominata, e la
-// registra se è nuova. La crea il download.
-func (b *Bot) autoFolder(ctx context.Context, parent, name string) (string, error) {
-	name = folders.Clean(name)
-	if known, err := b.store.AutoFolder(ctx, parent, name); known != "" || err != nil {
-		return known, err
-	}
-	dir := path.Join(parent, name)
-	if b.root.Exists(dir) {
-		return dir, nil
-	}
-	return dir, b.store.AddAutoFolder(ctx, parent, name, dir)
 }
 
 func (b *Bot) addFile(ctx context.Context, m Message, chat store.Chat) {
@@ -503,145 +510,188 @@ func (b *Bot) addFile(ctx context.Context, m Message, chat store.Chat) {
 	b.refresh(d.ID)
 }
 
-// episode è un episodio da mettere in coda.
-type episode struct {
-	season  int
-	number  string
-	name    string
-	payload store.Payload
-}
-
-func (b *Bot) addAnimeUnity(ctx context.Context, m Message, chat store.Chat, address string) {
-	name, found, err := source.AnimeUnity(ctx, address)
-	if err != nil {
-		b.failSite(ctx, m, "AnimeUnity", err)
-		return
+// addLink legge l'indirizzo nel messaggio e mette in coda, chiedendo cosa se è una serie e non è
+// scritto. Con follow la segue soltanto. Restituisce false se non c'è un indirizzo.
+func (b *Bot) addLink(m Message, chat store.Chat, follow bool) bool {
+	address, _ := links.Find(m.Text)
+	if address == "" {
+		return false
 	}
-	var episodes []episode
-	for _, e := range found {
-		episodes = append(episodes, episode{max(1, e.Season), e.Number, e.Filename, store.Payload{
-			Multipart: chat.Multipart, URL: e.URL, PageURL: address, EpisodeID: e.ID, EpisodeNumber: e.Number,
-		}})
-	}
-	b.addSeries(ctx, m, chat, store.AnimeUnity, name, episodes)
-}
-
-func (b *Bot) addStreamingCommunity(ctx context.Context, m Message, chat store.Chat, address string) {
-	title, err := source.StreamingCommunity(ctx, address)
-	if err != nil {
-		b.failSite(ctx, m, "StreamingCommunity", err)
-		return
-	}
-	if title.Movie {
-		b.addMovie(ctx, m, chat, title)
-		return
-	}
-	var episodes []episode
-	for _, e := range title.Episodes {
-		filename := fmt.Sprintf("%s S%02dE%s [StreamingCommunity].mp4", title.Name, e.Season, e.Label())
-		episodes = append(episodes, episode{e.Season, e.Number, filename, store.Payload{
-			PageURL: e.PageURL, TitleID: e.TitleID, EpisodeID: e.ID, EpisodeNumber: e.Number,
-		}})
-	}
-	b.addSeries(ctx, m, chat, store.StreamingCommunity, title.Name, episodes)
-}
-
-func (b *Bot) addMovie(ctx context.Context, m Message, chat store.Chat, title source.StreamingTitle) {
-	dir, ok := b.typed(ctx, m, chat, moviesFolder)
-	if !ok {
-		return
-	}
-	name := title.Name
-	if title.Year != "" {
-		name += " (" + title.Year + ")"
-	}
-	name = folders.Clean(name)
-	dir, err := b.autoFolder(ctx, dir, name)
-	if err != nil {
-		b.fail(m, err)
-		return
-	}
-	film := title.Episodes[0]
-	target := path.Join(dir, name+" [StreamingCommunity].mp4")
-	_, err = b.queue.Add(ctx, store.Download{ChatID: m.ChatID, MessageID: m.ID, Source: store.StreamingCommunity, Path: target,
-		Payload: store.Payload{PageURL: film.PageURL, TitleID: film.TitleID}})
-	if err != nil {
-		b.fail(m, err)
-		return
-	}
-	b.reply(m, fmt.Sprintf("<b>%s</b>\nDestinazione: %s\nFilm in coda.", html.EscapeString(name), folder(path.Dir(target))))
-}
-
-func (b *Bot) failSite(ctx context.Context, m Message, site string, err error) {
-	if ctx.Err() == nil {
-		log.Printf("%s: %v", site, err)
-		b.reply(m, "⚠️ "+site+": "+html.EscapeString(err.Error()))
-	}
-}
-
-func (b *Bot) addSeries(ctx context.Context, m Message, chat store.Chat, from store.Source, name string, episodes []episode) {
-	base := seriesFolder
-	if from == store.AnimeUnity {
-		base = animeFolder
-	}
-	dir, ok := b.typed(ctx, m, chat, base)
-	if !ok {
-		return
-	}
-	series := folders.Clean(name)
-	if series == "" {
-		series = string(from)
-	}
-	dir, err := b.autoFolder(ctx, dir, series)
-	if err != nil {
-		b.fail(m, err)
-		return
-	}
-	seen, seasons := map[string]bool{}, map[int]bool{}
-	var queued, present int
-	var first, last string
-	for _, e := range episodes {
-		filename := folders.Clean(e.name)
-		if filename == "" {
-			filename = "episodio-" + e.number + ".mp4"
-		}
-		season, err := b.autoFolder(ctx, dir, fmt.Sprintf("Season %02d", e.season))
+	// La lettura di una serie può durare minuti: non deve bloccare gli altri messaggi.
+	b.group.Go(func() {
+		ctx := b.ctx
+		plan, err := b.links.Resolve(ctx, address)
 		if err != nil {
-			b.fail(m, err)
+			b.failLink(ctx, m, err)
 			return
 		}
-		target := unique(path.Join(season, filename), seen)
-		_, err = b.queue.Add(ctx, store.Download{ChatID: m.ChatID, MessageID: m.ID, Source: from, Path: target, Payload: e.payload})
-		switch {
-		case errors.Is(err, queue.ErrExists) || errors.Is(err, queue.ErrQueued):
-			present++
-			continue
-		case err != nil:
-			b.fail(m, err)
+		dir, ok := b.typed(ctx, m, chat, plan.Base)
+		if !ok {
 			return
 		}
-		queued++
-		seasons[e.season] = true
-		last = fmt.Sprintf("S%02dE%s", e.season, e.number)
-		if first == "" {
-			first = last
+		target := links.Target{ChatID: m.ChatID, MessageID: m.ID, Dir: dir, Multipart: chat.Multipart}
+		if follow {
+			if err := b.links.Follow(ctx, plan, target); err != nil {
+				b.fail(m, err)
+				return
+			}
+			b.reply(m, following(plan))
+			return
+		}
+		_, after, _ := strings.Cut(m.Text, address)
+		// Ciò che segue attaccato all'indirizzo ne fa parte.
+		if cut := strings.IndexAny(after, " \t\r\n"); cut >= 0 {
+			after = after[cut:]
+		} else {
+			after = ""
+		}
+		keys, written := links.Select(plan, after)
+		if plan.Movie || !written && len(plan.Episodes) == 1 {
+			keys, written = plan.Keys(), true
+		}
+		if written {
+			b.queueLink(ctx, m, plan, keys, target)
+			return
+		}
+		b.ask(m, plan, target)
+	})
+	return true
+}
+
+func (b *Bot) failLink(ctx context.Context, m Message, err error) {
+	if ctx.Err() == nil {
+		b.reply(m, "⚠️ Collegamento non riuscito: "+html.EscapeString(err.Error()))
+	}
+}
+
+// ask chiede quali stagioni scaricare.
+func (b *Bot) ask(m Message, plan links.Plan, target links.Target) {
+	id := b.links.Hold(plan, target)
+	data := func(choice string) string { return "pick:" + id + ":" + choice }
+	buttons := [][]Button{{{fmt.Sprintf("Tutto (%d)", len(plan.Episodes)), data("all")}}}
+	if seasons := plan.Seasons(); len(seasons) > 1 {
+		// Telegram accetta al massimo 100 pulsanti.
+		for group := range slices.Chunk(seasons[:min(len(seasons), 90)], 3) {
+			var row []Button
+			for _, season := range group {
+				row = append(row, Button{fmt.Sprintf("Stagione %d", season), data(strconv.Itoa(season))})
+			}
+			buttons = append(buttons, row)
 		}
 	}
-	text := fmt.Sprintf("<b>%s</b>\nDestinazione: %s\nEpisodi in coda: <b>%d</b>", html.EscapeString(name), folder(dir), queued)
-	if queued > 0 {
-		text += fmt.Sprintf(" (%s – %s, stagioni: %d)", html.EscapeString(first), html.EscapeString(last), len(seasons))
+	buttons = append(buttons, []Button{{"Segui i prossimi", data("follow")}, {"Annulla", data("no")}})
+	first, last := plan.Episodes[0], plan.Episodes[len(plan.Episodes)-1]
+	b.reply(m, fmt.Sprintf("<b>%s</b>\nEpisodi: %d (S%02dE%s – S%02dE%s). Cosa scarico?\nPer sceglierne alcuni invia di nuovo l'indirizzo seguito, per esempio, da <code>S%02dE%s-E%s</code>.",
+		html.EscapeString(plan.Name), len(plan.Episodes), first.Season, html.EscapeString(first.Number), last.Season, html.EscapeString(last.Number),
+		last.Season, html.EscapeString(last.Number), html.EscapeString(last.Number)), buttons...)
+}
+
+func (b *Bot) pick(ctx context.Context, chatID int64, id, choice string, answer func(string)) {
+	m := Message{ChatID: chatID}
+	plan, target, err := b.links.Take(id, chatID)
+	if err != nil {
+		answer(sentence(err.Error()))
+		return
 	}
-	if present > 0 {
-		text += fmt.Sprintf("\nGià presenti o in coda: %d", present)
+	m.ID = target.MessageID
+	var keys []string
+	switch choice {
+	case "no":
+		answer("Annullato")
+		return
+	case "follow":
+		if err := b.links.Follow(ctx, plan, target); err != nil {
+			answer(sentence(err.Error()))
+			return
+		}
+		answer("Serie seguita")
+		b.reply(m, following(plan))
+		return
+	case "all":
+		keys = plan.Keys()
+	default:
+		keys, _ = links.Select(plan, "S"+choice)
 	}
-	b.reply(m, text)
+	answer("Metto in coda…")
+	b.queueLink(ctx, m, plan, keys, target)
+}
+
+func (b *Bot) queueLink(ctx context.Context, m Message, plan links.Plan, keys []string, target links.Target) {
+	result, err := b.links.Add(ctx, plan, keys, target)
+	if err != nil {
+		b.failLink(ctx, m, err)
+		return
+	}
+	var buttons [][]Button
+	if !plan.Movie {
+		if _, err := b.store.Follow(ctx, plan.ID); errors.Is(err, sql.ErrNoRows) {
+			buttons = [][]Button{{{"Segui i prossimi", "follow:" + b.links.Hold(plan, target)}}}
+		}
+	}
+	b.reply(m, queued(plan.Name, plan.Movie, result), buttons...)
+}
+
+func queued(name string, movie bool, r links.Result) string {
+	text := fmt.Sprintf("<b>%s</b>\nDestinazione: %s\n", html.EscapeString(name), folder(r.Dir))
+	switch {
+	case movie && r.Queued > 0:
+		return text + "Film in coda."
+	case movie:
+		return text + "Film già presente o in coda."
+	}
+	text += fmt.Sprintf("Episodi in coda: <b>%d</b>", r.Queued)
+	if r.Queued > 0 {
+		text += fmt.Sprintf(" (%s – %s, stagioni: %d)", html.EscapeString(r.First), html.EscapeString(r.Last), r.Seasons)
+	}
+	if r.Present > 0 {
+		text += fmt.Sprintf("\nGià presenti o in coda: %d", r.Present)
+	}
+	if len(r.Skipped) > 0 {
+		text += "\n⚠️ Senza collegamento diretto: " + html.EscapeString(short(strings.Join(r.Skipped, ", "), 300))
+	}
+	return text
+}
+
+func following(plan links.Plan) string {
+	return "🔔 Seguo <b>" + html.EscapeString(plan.Name) + "</b>: scarico gli episodi che usciranno."
+}
+
+func (b *Bot) listFollows(ctx context.Context, m Message) {
+	follows, err := b.store.Follows(ctx)
+	if err != nil {
+		b.fail(m, err)
+		return
+	}
+	if len(follows) == 0 {
+		b.reply(m, "Nessuna serie seguita. Per aggiungerne una: /segui seguito dall'indirizzo.")
+		return
+	}
+	for group := range slices.Chunk(follows, 20) {
+		text, buttons := "<b>Serie seguite</b>", [][]Button{}
+		for _, f := range group {
+			text += "\n- " + html.EscapeString(f.Name)
+			if f.Error != "" {
+				text += "\n  ⚠️ " + html.EscapeString(short(f.Error, 150))
+			}
+			buttons = append(buttons, []Button{{"Smetti: " + short(f.Name, 40), "unfollow:" + f.ID}})
+		}
+		b.reply(m, text, buttons...)
+	}
+}
+
+// Followed avvisa degli episodi nuovi di una serie seguita.
+func (b *Bot) Followed(f store.Follow, r links.Result) {
+	if f.ChatID != 0 {
+		b.reply(Message{ChatID: f.ChatID}, "🔔 "+queued(f.Name, false, r))
+	}
 }
 
 // Notify riceve gli eventi della coda; non blocca.
 func (b *Bot) Notify(e queue.Event) {
 	d := e.Download
 	b.refresh(d.ID)
-	if e.Kind != queue.Finished {
+	// I download della pagina web non hanno una chat.
+	if e.Kind != queue.Finished || d.ChatID == 0 {
 		return
 	}
 	b.mu.Lock()
@@ -789,6 +839,9 @@ func (b *Bot) updateStatus(ctx context.Context) error {
 		}
 	}
 	for chatID, items := range chats {
+		if chatID == 0 {
+			continue
+		}
 		m := statusText(items, queued[chatID])
 		b.mu.Lock()
 		last := b.lastSent[chatID]

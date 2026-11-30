@@ -47,6 +47,24 @@ CREATE TABLE IF NOT EXISTS folder (
     name TEXT NOT NULL,
     UNIQUE (parent, name)
 );
+CREATE TABLE IF NOT EXISTS link (
+    address TEXT NOT NULL PRIMARY KEY,
+    source TEXT NOT NULL,
+    error TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS follow (
+    id TEXT NOT NULL PRIMARY KEY,
+    address TEXT NOT NULL,
+    source TEXT NOT NULL,
+    name TEXT NOT NULL,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    dir TEXT NOT NULL,
+    multipart BOOLEAN NOT NULL DEFAULT 1,
+    seen TEXT NOT NULL DEFAULT '[]',
+    error TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE INDEX IF NOT EXISTS download_state ON download(state, id);
 CREATE INDEX IF NOT EXISTS download_message ON download(chat_id, message_id);
 `
@@ -364,7 +382,7 @@ func (s *Store) RenameFolder(ctx context.Context, from, to string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, column := range [][2]string{{"download", "path"}, {"chat", "current_dir"}, {"folder", "path"}, {"folder", "parent"}} {
+	for _, column := range [][2]string{{"download", "path"}, {"chat", "current_dir"}, {"folder", "path"}, {"folder", "parent"}, {"follow", "dir"}} {
 		query := strings.NewReplacer("{t}", column[0], "{c}", column[1]).Replace(
 			`UPDATE {t} SET {c} = ?1 || substr({c}, length(?2) + 1) WHERE {c} = ?2 OR substr({c}, 1, length(?2) + 1) = ?2 || '/'`)
 		if _, err := tx.ExecContext(ctx, query, to, from); err != nil {

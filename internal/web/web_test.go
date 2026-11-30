@@ -13,6 +13,7 @@ import (
 	rhapsoui "github.com/lucabravi/rhapso-ui"
 
 	"github.com/lucabravi/telegram-downloader/internal/folders"
+	"github.com/lucabravi/telegram-downloader/internal/links"
 	"github.com/lucabravi/telegram-downloader/internal/queue"
 	"github.com/lucabravi/telegram-downloader/internal/store"
 )
@@ -56,7 +57,7 @@ func TestPagesAndAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := &fakeQueue{}
-	handler, err := NewHandler(Options{Store: data, Root: root, Queue: q, Online: func() bool { return true }, Workers: 3, Manga: rhapsoui.NewMangaSettings("")})
+	handler, err := NewHandler(Options{Store: data, Root: root, Queue: q, Links: links.New(t.Context(), data, root, nil, nil), Online: func() bool { return true }, Workers: 3, Manga: rhapsoui.NewMangaSettings("")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +75,7 @@ func TestPagesAndAPI(t *testing.T) {
 		}
 		return recorder.Body.String()
 	}
-	for _, path := range []string{"/", "/history", "/static/app.js", "/static/activity.js", "/static/history.js", "/static/app.css", "/rhapso-ui/boot.js", "/health"} {
+	for _, path := range []string{"/", "/add", "/history", "/static/add.js", "/static/app.js", "/static/activity.js", "/static/history.js", "/static/app.css", "/rhapso-ui/boot.js", "/health"} {
 		call(http.MethodGet, path, 200)
 	}
 	call(http.MethodGet, "/altro", 404)
@@ -113,6 +114,33 @@ func TestPagesAndAPI(t *testing.T) {
 	call(http.MethodPost, "/api/folders/rename", 409)
 	body = `{"path":"A","name":"B"}`
 	if got := call(http.MethodPost, "/api/folders/rename", 200); !strings.Contains(got, `"path":"B"`) {
+		t.Fatal(got)
+	}
+	if err := data.AddLink(t.Context(), store.Link{Address: "https://x/1", Source: store.AnimeUnity, Error: "giù"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(http.MethodGet, "/api/status", 200); !strings.Contains(got, `"links":[{"address":"https://x/1"`) {
+		t.Fatal(got)
+	}
+	body = `{"address":"https://x/1"}`
+	call(http.MethodPost, "/api/links/resolve", 422)
+	call(http.MethodPost, "/api/links/forget", 204)
+	if got := call(http.MethodGet, "/api/status", 200); !strings.Contains(got, `"links":[]`) {
+		t.Fatal(got)
+	}
+	body = `{"id":"x"}`
+	call(http.MethodPost, "/api/links/add", 400)
+	call(http.MethodPost, "/api/follows/check", 404)
+	body = `{"id":"x","keys":["E1"],"dir":"../fuori"}`
+	call(http.MethodPost, "/api/links/add", 409)
+	if err := data.AddFollow(t.Context(), store.Follow{ID: "x", Name: "Serie", Dir: "anime", Seen: []string{"E1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(http.MethodGet, "/api/follows", 200); !strings.Contains(got, `"name":"Serie"`) || !strings.Contains(got, `"seen":1`) {
+		t.Fatal(got)
+	}
+	call(http.MethodPost, "/api/follows/remove", 204)
+	if got := call(http.MethodGet, "/api/follows", 200); got != "[]\n" {
 		t.Fatal(got)
 	}
 	if q.stopped != 12 {

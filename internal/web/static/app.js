@@ -43,8 +43,10 @@ export async function request(path, options) {
   throw new Error(body.error || "Il server non risponde correttamente.");
 }
 
-export function alertMessage(text) {
-  const box = element("div", {class: "alert alert-danger alert-dismissible", role: "alert"}, text,
+export const post = (path, body) => request(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+
+export function alertMessage(text, kind = "danger") {
+  const box = element("div", {class: `alert alert-${kind} alert-dismissible`, role: "alert"}, text,
     element("button", {type: "button", class: "btn-close", "aria-label": "Chiudi", onclick: () => box.remove()}));
   document.getElementById("alerts").replaceChildren(box);
 }

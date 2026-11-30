@@ -21,7 +21,7 @@ const badge = (item) => {
 };
 const actions = (item) => item.state === "completed" ? "" : element("div", {class: "row-actions"},
   action(item.id, "retry", "Riprova", "bi-arrow-repeat", "btn-soft", load),
-  item.state === "stopped" ? action(item.id, "delete", "Cancella", "bi-trash", "btn-outline-danger", load, "Cancellare questo download dalla cronologia?") : "");
+  item.state === "stopped" || item.state === "failed" ? action(item.id, "delete", "Cancella", "bi-trash", "btn-outline-danger", load, "Cancellare questo download dalla cronologia?") : "");
 const filters = () => new URLSearchParams([...new FormData(form)].filter(([, value]) => value));
 
 function row(item) {

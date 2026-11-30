@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,6 +24,9 @@ import (
 
 const partSuffix = ".part"
 
+// spaceMargin è lo spazio che deve restare mentre si scarica un file di dimensione ignota.
+const spaceMargin = 1 << 30
+
 // Errori di Add, Stop e Retry.
 var (
 	ErrExists     = errors.New("esiste già un file con lo stesso nome")
@@ -35,7 +39,7 @@ var (
 	ErrName       = errors.New("il nome della cartella non è valido")
 	ErrTaken      = errors.New("esiste già una cartella con quel nome")
 	ErrSpace      = errors.New("spazio su disco insufficiente")
-	ErrNotStopped = errors.New("il download non è fermato")
+	ErrNotStopped = errors.New("il download non è fermato o fallito")
 )
 
 // Attempt è un tentativo di scaricare il file. Può essere ripetuto.
@@ -85,6 +89,7 @@ type job struct {
 	progress fetch.Progress
 	cancel   context.CancelFunc
 	stopped  bool
+	failure  error // motivo per cui la coda lo ha interrotto
 	reserved bool  // il suo spazio è già stato assegnato
 	present  int64 // byte che erano già sul disco
 
@@ -143,6 +148,7 @@ func (q *Queue) Run(ctx context.Context) error {
 		select {
 		case <-ticker.C:
 			q.measure()
+			q.watchSpace()
 		case <-ctx.Done():
 			q.group.Wait()
 			return nil
@@ -195,7 +201,7 @@ func (q *Queue) Retry(ctx context.Context, id int64) error {
 	return nil
 }
 
-// Delete toglie dalla cronologia un download fermato.
+// Delete toglie dalla cronologia un download fermato o fallito, con il suo file parziale.
 func (q *Queue) Delete(ctx context.Context, id int64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -205,8 +211,11 @@ func (q *Queue) Delete(ctx context.Context, id int64) error {
 		return ErrNotFound
 	case err != nil:
 		return err
-	case d.State != store.Stopped:
+	case d.State != store.Stopped && d.State != store.Failed:
 		return ErrNotStopped
+	}
+	if final, err := q.root.Abs(d.Path); err == nil && q.sources[d.Source].Resumable && os.Remove(q.partOf(d, final)) == nil {
+		q.removeFolders(d)
 	}
 	return q.store.Delete(ctx, id)
 }
@@ -331,6 +340,8 @@ func (q *Queue) process(ctx context.Context, j *job) {
 		d.Size, _, _ = j.progress.Read()
 	case j.stopped:
 		d.State, d.Error = store.Stopped, ""
+	case j.failure != nil:
+		d.State, d.Error = store.Failed, j.failure.Error()
 	case q.ctx.Err() != nil:
 		return // resta da riprendere
 	default:
@@ -356,7 +367,10 @@ func (q *Queue) download(ctx context.Context, j *job) error {
 	}
 	resumable, part := q.sources[d.Source].Resumable, q.partOf(d, final)
 	if err := q.reserve(j, part); err != nil {
-		os.Remove(part)
+		// Un file parziale da riprendere resta: si continua quando c'è posto.
+		if !resumable {
+			os.Remove(part)
+		}
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
@@ -377,7 +391,7 @@ func (q *Queue) download(ctx context.Context, j *job) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	// Allo spegnimento il file parziale resta, per continuare al prossimo avvio.
-	if resumable && q.ctx.Err() != nil && !j.stopped {
+	if resumable && !j.stopped && (q.ctx.Err() != nil || j.failure != nil) {
 		return err
 	}
 	os.Remove(part)
@@ -394,7 +408,7 @@ func (q *Queue) partOf(d store.Download, final string) string {
 }
 
 // reserve verifica che il file stia sul disco insieme a ciò che manca agli altri in corso. Vale
-// solo per le dimensioni note.
+// Se la dimensione non si conosce ancora basta che resti un margine.
 func (q *Queue) reserve(j *job, part string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -415,7 +429,7 @@ func (q *Queue) reserve(j *job, part string) error {
 			needed += other.missing()
 		}
 	}
-	if j.download.Size > 0 && needed > free {
+	if needed > free || j.download.Size == 0 && free-needed < spaceMargin {
 		return ErrSpace
 	}
 	j.reserved = true
@@ -424,8 +438,48 @@ func (q *Queue) reserve(j *job, part string) error {
 
 // missing è quanto resta da scrivere, per quel che se ne sa.
 func (j *job) missing() int64 {
-	received, _, _ := j.progress.Read()
-	return max(0, j.download.Size-max(received, j.present))
+	received, total, _ := j.progress.Read()
+	if j.download.Size > 0 {
+		total = j.download.Size
+	}
+	return max(0, total-max(received, j.present))
+}
+
+// watchSpace interrompe i download di dimensione ignota all'avvio che non stanno più sul disco.
+func (q *Queue) watchSpace() {
+	q.mu.Lock()
+	unknown := false
+	for _, job := range q.running {
+		unknown = unknown || job.download.Size == 0
+	}
+	q.mu.Unlock()
+	if !unknown {
+		return
+	}
+	free, err := q.available()
+	if err != nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	needed := int64(0)
+	for _, job := range q.running {
+		if job.reserved && job.failure == nil && !job.stopped {
+			needed += job.missing()
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(q.running)) {
+		job := q.running[id]
+		if job.download.Size > 0 || !job.reserved || job.failure != nil || job.stopped {
+			continue
+		}
+		_, total, _ := job.progress.Read()
+		if needed > free || total == 0 && free-needed < spaceMargin {
+			needed -= job.missing()
+			job.failure = ErrSpace
+			job.cancel()
+		}
+	}
 }
 
 // removeFolders toglie le cartelle create dal bot che un download non riuscito lascia vuote, se

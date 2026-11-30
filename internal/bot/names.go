@@ -5,7 +5,6 @@ import (
 	"path"
 	"regexp"
 	"strconv"
-	"strings"
 
 	"github.com/lucabravi/telegram-downloader/internal/folders"
 )
@@ -76,17 +75,6 @@ func fileName(m Message, auto bool) string {
 		name = fmt.Sprintf("file-%d", m.ID)
 	}
 	return name
-}
-
-// unique aggiunge _2, _3… ai nomi già usati.
-func unique(name string, seen map[string]bool) string {
-	extension := path.Ext(name)
-	base, candidate := strings.TrimSuffix(name, extension), name
-	for n := 2; seen[strings.ToLower(candidate)]; n++ {
-		candidate = fmt.Sprintf("%s_%d%s", base, n, extension)
-	}
-	seen[strings.ToLower(candidate)] = true
-	return candidate
 }
 
 // Bytes scrive una dimensione in forma leggibile.

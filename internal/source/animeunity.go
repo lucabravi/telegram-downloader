@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/url"
 	"path"
 	"regexp"
@@ -26,13 +25,18 @@ var (
 	errNoEpisodes  = errors.New("nessun episodio trovato")
 )
 
-// Episode è un episodio da scaricare da AnimeUnity.
+// Episode è un episodio di AnimeUnity; il collegamento diretto si ricava quando serve.
 type Episode struct {
-	ID       int64 // del video: ogni lingua di un episodio ne ha uno
-	Number   string
-	Filename string
-	URL      string
-	Season   int
+	ID     int64 // del video: ogni lingua di un episodio ne ha uno
+	Number string
+	Season int
+}
+
+// Video è il collegamento diretto di un episodio. La stagione è quella scritta nel nome del file,
+// altrimenti quella dell'episodio.
+type Video struct {
+	URL, Filename string
+	Season        int
 }
 
 // FindAnimeUnity cerca nel testo un indirizzo di AnimeUnity.
@@ -63,30 +67,34 @@ func AnimeUnity(ctx context.Context, pageURL string) (string, []Episode, error) 
 	}
 	var episodes []Episode
 	for _, raw := range infos {
-		video := raw.video(page.Video.Language)
-		if video == 0 {
-			continue
+		if video := raw.video(page.Video.Language); video != 0 {
+			episodes = append(episodes, Episode{video, firstOf(string(raw.Number), "?"), max(1, season)})
 		}
-		number := firstOf(string(raw.Number), "?")
-		address, err := site.download(ctx, c, video)
-		if err != nil {
-			if ctx.Err() != nil {
-				return "", nil, ctx.Err()
-			}
-			log.Printf("AnimeUnity: episodio %s saltato: %v", number, err)
-			continue
-		}
-		filename := animeUnityFilename(address, number)
-		found := seasonOf(filename)
-		if found == 0 {
-			found = season
-		}
-		episodes = append(episodes, Episode{video, number, filename, address, found})
 	}
 	if len(episodes) == 0 {
-		return "", nil, errors.New("nessun episodio ha un collegamento diretto")
+		return "", nil, errNoEpisodes
 	}
 	return series, episodes, nil
+}
+
+// AnimeUnityVideo ricava il collegamento diretto di un episodio.
+func AnimeUnityVideo(ctx context.Context, pageURL string, episode Episode) (Video, error) {
+	address, err := RefreshAnimeUnity(ctx, pageURL, episode.ID)
+	if err != nil {
+		return Video{}, err
+	}
+	filename := animeUnityFilename(address, episode.Number)
+	season := seasonOf(filename)
+	if season == 0 {
+		season = episode.Season
+	}
+	return Video{address, filename, season}, nil
+}
+
+// AnimeUnityID è l'id della serie in un indirizzo, vuoto se l'indirizzo non è valido.
+func AnimeUnityID(pageURL string) string {
+	site, _ := parseAnimeUnity(pageURL)
+	return site.id
 }
 
 // RefreshAnimeUnity ricava un nuovo indirizzo per un video: quelli diretti scadono.

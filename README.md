@@ -7,6 +7,10 @@ Bot Telegram, scritto in Go, che salva sul server i file ricevuti e le serie di 
 - Solo gli utenti elencati in `ADMINS` possono usare il bot.
 - Ogni chat ha la sua cartella, che non può uscire da `DOWNLOAD_FOLDER`.
 - Un indirizzo `/anime/<id>-<nome>` di AnimeUnity mette in coda gli episodi in `Nome/Season XX`, nella lingua del video indicato; uno `/it/titles/...` o `/it/watch/<id>` di StreamingCommunity mette in coda tutte le stagioni, oppure il film.
+- Per una serie il bot chiede quali stagioni scaricare; dopo l'indirizzo si può scrivere `S02`, `S01-S03`, `S02E03-E07`, `E5` o `tutto`. Dalla pagina Aggiungi si scelgono anche i singoli episodi.
+- Una serie si può seguire, con `/segui` o dalla pagina Aggiungi: ogni 6 ore si cercano gli episodi nuovi. Quelli già usciti non si scaricano.
+- Da StreamingCommunity si prendono il video migliore, l'audio italiano se è separato e i sottotitoli italiani, che restano una traccia del file.
+- I collegamenti non riusciti restano in Attività, da riprovare o cancellare.
 - Con `/autodest` (attivo se non lo si spegne) i collegamenti vanno in `movies`, `series` o `anime`, salvo che la chat sia già in una loro sottocartella.
 - Le cartelle create dal bot si possono rinominare dalla Cronologia: i download successivi usano il nuovo nome.
 - La coda è nel database: dopo un riavvio i download riprendono. I file Telegram continuano da dove erano arrivati, rifacendo al massimo 64 MiB; gli altri ricominciano.

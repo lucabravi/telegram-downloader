@@ -18,6 +18,7 @@ import (
 	rhapsoui "github.com/lucabravi/rhapso-ui"
 
 	"github.com/lucabravi/telegram-downloader/internal/folders"
+	"github.com/lucabravi/telegram-downloader/internal/links"
 	"github.com/lucabravi/telegram-downloader/internal/queue"
 	"github.com/lucabravi/telegram-downloader/internal/store"
 )
@@ -41,6 +42,7 @@ type Options struct {
 	Store   *store.Store
 	Root    folders.Root
 	Queue   Queue
+	Links   *links.Links
 	Online  func() bool
 	Workers int
 	Manga   *rhapsoui.MangaSettings
@@ -60,6 +62,7 @@ func NewHandler(options Options) (http.Handler, error) {
 	mux := http.NewServeMux()
 	for path, page := range map[string]struct{ name, title string }{
 		"/{$}":     {"activity", "Telegram Downloader"},
+		"/add":     {"add", "Aggiungi · Telegram Downloader"},
 		"/history": {"history", "Cronologia · Telegram Downloader"},
 	} {
 		parsed, err := template.ParseFS(files, "templates/base.html", "templates/"+page.name+".html")
@@ -92,6 +95,12 @@ func NewHandler(options Options) (http.Handler, error) {
 	mux.HandleFunc("POST /api/downloads/{id}/retry", s.change(func(ctx context.Context, id int64) error { return s.Queue.Retry(ctx, id) }))
 	mux.HandleFunc("POST /api/downloads/{id}/delete", s.change(func(ctx context.Context, id int64) error { return s.Queue.Delete(ctx, id) }))
 	mux.HandleFunc("POST /api/folders/rename", s.rename)
+	mux.HandleFunc("POST /api/links/resolve", s.resolve)
+	mux.HandleFunc("POST /api/links/add", s.add)
+	mux.HandleFunc("POST /api/links/forget", s.forget)
+	mux.HandleFunc("GET /api/follows", s.follows)
+	mux.HandleFunc("POST /api/follows/check", s.checkFollow)
+	mux.HandleFunc("POST /api/follows/remove", s.removeFollow)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.Store.Ping(r.Context()); err != nil {
 			writeError(w, err)
@@ -163,7 +172,8 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 		Waiting []item         `json:"waiting"`
 		Disk    *folders.Usage `json:"disk"`
 		Day     map[string]any `json:"day"`
-	}{Online: s.Online(), Workers: s.Workers, Active: []activeItem{}, Waiting: []item{}}
+		Links   []linkItem     `json:"links"`
+	}{Online: s.Online(), Workers: s.Workers, Active: []activeItem{}, Waiting: []item{}, Links: []linkItem{}}
 	for _, a := range active {
 		shown := activeItem{item: itemOf(a.Download), Received: a.Received, Percent: a.Percent, Speed: a.Speed, Average: a.Average, Attempts: a.Attempts, Retrying: !a.RetryAt.IsZero()}
 		shown.Size, shown.Error = a.Total, a.LastErr
@@ -180,6 +190,14 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+	failures, err := s.Store.Links(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	for _, l := range failures {
+		response.Links = append(response.Links, linkItem{l.Address, l.Source, l.Error, l.At.Unix()})
 	}
 	response.Day = map[string]any{"completed": completed, "failed": failed, "bytes": size}
 	writeJSON(w, http.StatusOK, response)
@@ -230,8 +248,7 @@ func (s *server) folders(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) rename(w http.ResponseWriter, r *http.Request) {
 	var request struct{ Path, Name string }
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&request); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Richiesta non valida."})
+	if !readJSON(w, r, &request) {
 		return
 	}
 	path, err := s.Queue.Rename(context.WithoutCancel(r.Context()), request.Path, request.Name)
@@ -266,6 +283,14 @@ func (s *server) change(do func(context.Context, int64) error) http.HandlerFunc 
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(target); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Richiesta non valida."})
+		return false
+	}
+	return true
 }
 
 func writeError(w http.ResponseWriter, err error) {

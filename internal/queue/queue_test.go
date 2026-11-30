@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -396,4 +397,56 @@ func TestSpaceCountsOtherDownloads(t *testing.T) {
 		t.Fatal(got.Error)
 	}
 	f.state(t, add("c", 40).ID, store.Running)
+}
+
+func TestSpaceUnknownSize(t *testing.T) {
+	f := newFixture(t, 2, 0, func(_ store.Download, _ string) Attempt {
+		return func(ctx context.Context, p *fetch.Progress) error {
+			p.SetTotal(5 << 30)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	})
+	var free atomic.Int64
+	f.available = func() (int64, error) { return free.Load(), nil }
+	free.Store(spaceMargin - 1)
+	f.start(t)
+	if got := f.state(t, f.add(t, "a").ID, store.Failed); got.Error != ErrSpace.Error() {
+		t.Fatal(got.Error)
+	}
+	// La dimensione si scopre durante il download.
+	free.Store(2 << 30)
+	second := f.add(t, "b")
+	if got := f.state(t, second.ID, store.Failed); got.Error != ErrSpace.Error() {
+		t.Fatal(got.Error)
+	}
+	if err := f.Delete(t.Context(), second.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNoSpaceKeepsPart(t *testing.T) {
+	f := newFixture(t, 1, 0, block)
+	source := f.sources[store.Telegram]
+	source.Resumable = true
+	f.sources[store.Telegram] = source
+	f.available = func() (int64, error) { return 10, nil }
+	d, err := f.Add(t.Context(), store.Download{Source: store.Telegram, Path: "a", Size: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final, _ := f.root.Abs("a")
+	part := f.partOf(d, final)
+	os.WriteFile(part, []byte("metà"), 0o644)
+	f.start(t)
+	f.state(t, d.ID, store.Failed)
+	if _, err := os.Stat(part); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Delete(t.Context(), d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(part); err == nil {
+		t.Fatal("file parziale rimasto")
+	}
 }

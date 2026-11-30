@@ -22,6 +22,7 @@ import (
 	"github.com/lucabravi/telegram-downloader/internal/bot"
 	"github.com/lucabravi/telegram-downloader/internal/fetch"
 	"github.com/lucabravi/telegram-downloader/internal/folders"
+	"github.com/lucabravi/telegram-downloader/internal/links"
 	"github.com/lucabravi/telegram-downloader/internal/queue"
 	"github.com/lucabravi/telegram-downloader/internal/source"
 	"github.com/lucabravi/telegram-downloader/internal/store"
@@ -81,8 +82,12 @@ func run() error {
 		store.AnimeUnity:         {Prepare: prepareAnimeUnity, Retryable: retryableAnimeUnity},
 		store.StreamingCommunity: {Prepare: prepareStreamingCommunity, Attempts: 3, Retryable: func(error) bool { return true }},
 	}, workers, chats.Notify)
+	// Il primo errore ferma tutto.
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	titles := links.New(work, data, root, downloads, chats.Followed)
 	handler, err := web.NewHandler(web.Options{
-		Store: data, Root: root, Queue: downloads, Online: client.Online, Workers: workers,
+		Store: data, Root: root, Queue: downloads, Links: titles, Online: client.Online, Workers: workers,
 		Manga: rhapsoui.NewMangaSettings(os.Getenv("MANGA_API_URL")),
 		Apps:  rhapsoui.LoadApps(os.Getenv("SUITE_APPS")),
 	})
@@ -91,10 +96,7 @@ func run() error {
 	}
 	server := &http.Server{Addr: ":" + env("WEB_PORT", "8080"), Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 
-	// Il primo errore ferma tutto.
-	work, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	chats.Attach(work, client, downloads)
+	chats.Attach(work, client, downloads, titles)
 	var group sync.WaitGroup
 	group.Go(func() {
 		if err := downloads.Run(work); err != nil {
@@ -102,6 +104,7 @@ func run() error {
 		}
 	})
 	group.Go(chats.Run)
+	group.Go(titles.Run)
 	group.Go(func() { client.Run(work) })
 	group.Go(func() {
 		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

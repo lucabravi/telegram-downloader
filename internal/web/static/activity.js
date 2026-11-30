@@ -1,9 +1,10 @@
-import {action, bytes, duration, element, fileName, moment, request, sources} from "./app.js";
+import {action, alertMessage, bytes, duration, element, fileName, moment, post, request, sources} from "./app.js";
 
 const interval = 2000;
 const shownWaiting = 100;
 const cards = new Map();
 let waitingKey = null;
+let linksKey = "";
 let timer = 0;
 let busy = false;
 
@@ -40,7 +41,27 @@ function fill(parts, item) {
   parts.error.textContent = item.error ? `Tentativi falliti: ${item.attempts}. ${item.error}` : "";
 }
 
+function renderLinks(links) {
+  const key = JSON.stringify(links);
+  if (key === linksKey) return;
+  linksKey = key;
+  document.getElementById("links-section").hidden = !links.length;
+  document.getElementById("links").replaceChildren(...links.map((link) => element("article", {class: "panel download-card"},
+    element("div", {class: "download-head"},
+      element("div", {class: "file-name"}, element("strong", {}, link.address), element("small", {}, `${sources[link.source] || link.source} · ${moment(link.at)}`)),
+      element("div", {class: "row-actions"},
+        element("a", {class: "btn btn-sm btn-soft", href: `/add?${new URLSearchParams({link: link.address})}`}, element("i", {class: "bi bi-arrow-clockwise", "aria-hidden": "true"}), " Riprova"),
+        element("button", {type: "button", class: "btn btn-sm btn-outline-danger", onclick: async (event) => {
+          event.currentTarget.disabled = true;
+          try { await post("/api/links/forget", {address: link.address}); } catch (error) { alertMessage(error.message); }
+          linksKey = "";
+          update();
+        }}, element("i", {class: "bi bi-trash", "aria-hidden": "true"}), " Cancella"))),
+    element("p", {class: "download-error"}, link.error))));
+}
+
 function render(status) {
+  renderLinks(status.links);
   const connection = document.getElementById("connection");
   connection.className = `status ${status.online ? "good" : "bad"}`;
   connection.textContent = status.online ? "Telegram collegato" : "Telegram scollegato";
@@ -67,7 +88,7 @@ function render(status) {
     if (list.children[index] !== parts.root) list.insertBefore(parts.root, list.children[index] || null);
   });
   if (!status.active.length && !list.querySelector(".empty-state")) {
-    list.replaceChildren(element("div", {class: "panel empty-state"}, element("strong", {}, "Nessun download in corso"), element("span", {}, "Invia un file o un indirizzo al bot.")));
+    list.replaceChildren(element("div", {class: "panel empty-state"}, element("strong", {}, "Nessun download in corso"), element("span", {}, "Invia un file o un indirizzo al bot, oppure usa Aggiungi.")));
   }
 
   const key = status.waiting.map((item) => item.id).join();

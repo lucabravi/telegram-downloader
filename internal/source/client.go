@@ -4,6 +4,7 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,10 @@ func (c client) text(ctx context.Context, address, referer string) (string, erro
 		request.Header.Set("Referer", referer)
 	}
 	response, err := c.http.Do(request)
+	if failed, ok := errors.AsType[*url.Error](err); ok {
+		// L'indirizzo può contenere un token: non deve finire nei messaggi.
+		return "", fmt.Errorf("%s: %w", request.URL.Host, failed.Err)
+	}
 	if err != nil {
 		return "", err
 	}

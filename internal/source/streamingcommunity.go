@@ -54,8 +54,12 @@ func (e StreamingEpisode) Label() string {
 	return e.Number
 }
 
-// Stream è il flusso HLS di un episodio.
-type Stream struct{ PlaylistURL, Referer string }
+// Stream è il flusso HLS di un episodio. AudioURL è vuoto se l'audio è insieme al video.
+type Stream struct {
+	PlaylistURL, Referer string
+	AudioURL, Language   string
+	Subtitles            string // WebVTT in italiano, se c'è
+}
 
 // FindStreamingCommunity cerca nel testo un indirizzo di StreamingCommunity.
 func FindStreamingCommunity(text string) string { return streamingURL.FindString(text) }
@@ -265,7 +269,11 @@ func StreamingCommunityStream(ctx context.Context, pageURL string, titleID, epis
 	if err != nil {
 		return Stream{}, fmt.Errorf("lettore non raggiungibile: %w", err)
 	}
-	return parseEmbed(content, embed)
+	stream, err := parseEmbed(content, embed)
+	if err != nil {
+		return Stream{}, err
+	}
+	return stream.tracks(ctx, c)
 }
 
 func parseEmbed(content string, embed *url.URL) (Stream, error) {
@@ -295,5 +303,5 @@ func parseEmbed(content string, embed *url.URL) (Stream, error) {
 	existing := address.Query()
 	maps.Copy(existing, playlist)
 	address.RawQuery = existing.Encode()
-	return Stream{address.String(), embed.String()}, nil
+	return Stream{PlaylistURL: address.String(), Referer: embed.String()}, nil
 }

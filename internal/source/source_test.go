@@ -71,14 +71,21 @@ func TestAnimeUnity(t *testing.T) {
 	if err != nil || name != "Nome & Co" {
 		t.Fatal(name, err)
 	}
-	want := []Episode{
-		{81, "9.5", "N.S03E09 [AnimeUnity].mp4", "https://cdn/b.mp4?filename=N.S03E09.mp4", 3},
-		{91, "10", "Nome 10 [AnimeUnity].mp4", "https://cdn/a.mp4?filename=Nome%3A+10.mp4&expires=5", 2},
-	}
-	if !slices.Equal(episodes, want) {
+	if want := []Episode{{71, "1", 2}, {81, "9.5", 2}, {91, "10", 2}}; !slices.Equal(episodes, want) {
 		t.Fatalf("%+v", episodes)
 	}
-	if address, err := RefreshAnimeUnity(t.Context(), base+"/anime/12-nome", 81); err != nil || address != want[0].URL {
+	for i, want := range map[int]Video{
+		1: {"https://cdn/b.mp4?filename=N.S03E09.mp4", "N.S03E09 [AnimeUnity].mp4", 3},
+		2: {"https://cdn/a.mp4?filename=Nome%3A+10.mp4&expires=5", "Nome 10 [AnimeUnity].mp4", 2},
+	} {
+		if got, err := AnimeUnityVideo(t.Context(), base+"/anime/12-nome/91", episodes[i]); err != nil || got != want {
+			t.Fatalf("%+v %v", got, err)
+		}
+	}
+	if _, err := AnimeUnityVideo(t.Context(), base+"/anime/12-nome/91", episodes[0]); err == nil {
+		t.Fatal("atteso un errore")
+	}
+	if address, err := RefreshAnimeUnity(t.Context(), base+"/anime/12-nome", 81); err != nil || address != "https://cdn/b.mp4?filename=N.S03E09.mp4" {
 		t.Fatal(address, err)
 	}
 	if _, err := RefreshAnimeUnity(t.Context(), base+"/anime/12-nome", 77); err == nil {
@@ -99,11 +106,12 @@ func TestStreamingCommunity(t *testing.T) {
 	const base = "https://streamingcommunityz.taxi"
 	title := `"title":{"id":115,"name":"Rick & Morty","slug":"rick","seasons":[{"number":1},{"number":2}]}`
 	use(t, pages{
-		base + "/it/watch/115":                                    inertia(`{` + title + `}`),
-		base + "/it/titles/115-rick":                              inertia(`{` + title + `,"loadedSeason":{"number":1,"episodes":[{"id":102,"number":10},{"id":101,"number":"2"},{"id":5,"number":null}]}}`),
-		base + "/it/titles/115-rick/season-2":                     inertia(`{` + title + `,"loadedSeason":{"number":2,"episodes":[{"id":201,"number":1}]}}`),
-		base + "/it/iframe/115?episode_id=101&next_episode=1":     `<iframe class="x" src="https://vixcloud.co/embed/72?scz=1&amp;lang=en&canPlayFHD=1"></iframe>`,
-		"https://vixcloud.co/embed/72?scz=1&lang=en&canPlayFHD=1": `<script>window.video = {name: 'x', id: '72'}; const params = {'token': 'abc', 'expires': 199};</script>`,
+		base + "/it/watch/115":                                                    inertia(`{` + title + `}`),
+		base + "/it/titles/115-rick":                                              inertia(`{` + title + `,"loadedSeason":{"number":1,"episodes":[{"id":102,"number":10},{"id":101,"number":"2"},{"id":5,"number":null}]}}`),
+		base + "/it/titles/115-rick/season-2":                                     inertia(`{` + title + `,"loadedSeason":{"number":2,"episodes":[{"id":201,"number":1}]}}`),
+		base + "/it/iframe/115?episode_id=101&next_episode=1":                     `<iframe class="x" src="https://vixcloud.co/embed/72?scz=1&amp;lang=en&canPlayFHD=1"></iframe>`,
+		"https://vixcloud.co/embed/72?scz=1&lang=en&canPlayFHD=1":                 `<script>window.video = {name: 'x', id: '72'}; const params = {'token': 'abc', 'expires': 199};</script>`,
+		"https://vixcloud.co/playlist/72?expires=199&h=1&lang=en&scz=1&token=abc": "#EXTM3U\n#EXTINF:4,\nuno.ts\n",
 	})
 	found, err := StreamingCommunity(t.Context(), base+"/it/watch/115")
 	if err != nil || found.Name != "Rick & Morty" || found.Movie {
@@ -129,13 +137,34 @@ func TestStreamingCommunityMovie(t *testing.T) {
 		base + "/it/titles/44-film":           inertia(`{"title":{"id":44,"name":"Film","slug":"film","type":"movie","release_date":"2015-02-05","seasons":[],"seasons_count":0},"loadedSeason":null}`),
 		base + "/it/iframe/44":                `<iframe src="https://vixcloud.co/embed/9?lang=it"></iframe>`,
 		"https://vixcloud.co/embed/9?lang=it": `<script>window.video = {id: '9'}; window.masterPlaylist = {params: {'token': 'abc', 'expires': 199}, url: 'https://vixcloud.cc/playlist/9?b=1'}</script>`,
+		"https://vixcloud.cc/playlist/9?b=1&expires=199&lang=it&token=abc": `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English, HD",DEFAULT=YES,LANGUAGE="eng",URI="/audio/eng"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Italiano",DEFAULT=NO,LANGUAGE="ita",URI="/audio/ita"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",FORCED=YES,LANGUAGE="ita",URI="/sub/forced"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",FORCED=NO,LANGUAGE="eng",URI="/sub/eng"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",FORCED=NO,LANGUAGE="ita",URI="/sub/ita"
+#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=640x360,AUDIO="a",SUBTITLES="s"
+/video/360
+#EXT-X-STREAM-INF:BANDWIDTH=4000,RESOLUTION=1280x720,AUDIO="a",SUBTITLES="s"
+/video/720
+`,
+		"https://vixcloud.cc/sub/ita":     "#EXTM3U\n#EXTINF:9,\nuno.vtt\n#EXTINF:9,\ndue.vtt\n",
+		"https://vixcloud.cc/sub/uno.vtt": "\ufeffWEBVTT\r\nX: y\r\n\r\n00:01.000 --> 00:02.000\r\nCiao\r\n",
+		"https://vixcloud.cc/sub/due.vtt": "WEBVTT\n\n00:05.000 --> 00:06.000\nFine\n",
 	})
 	found, err := StreamingCommunity(t.Context(), base+"/it/titles/44-film")
 	if err != nil || !found.Movie || found.Year != "2015" || len(found.Episodes) != 1 {
 		t.Fatal(found, err)
 	}
 	stream, err := StreamingCommunityStream(t.Context(), found.Episodes[0].PageURL, 44, 0)
-	if err != nil || stream.PlaylistURL != "https://vixcloud.cc/playlist/9?b=1&expires=199&lang=it&token=abc" {
-		t.Fatal(stream, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Stream{
+		PlaylistURL: "https://vixcloud.cc/video/720", Referer: "https://vixcloud.co/embed/9?lang=it", AudioURL: "https://vixcloud.cc/audio/ita", Language: "ita",
+		Subtitles: "WEBVTT\n\n00:01.000 --> 00:02.000\nCiao\n\n00:05.000 --> 00:06.000\nFine\n\n",
+	}
+	if stream != want {
+		t.Fatalf("%+v", stream)
 	}
 }

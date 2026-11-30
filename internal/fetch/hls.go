@@ -24,17 +24,44 @@ var FFmpeg = "ffmpeg"
 
 var (
 	duration   = regexp.MustCompile(`Duration: (\d+):(\d\d):(\d\d)`)
+	secret     = regexp.MustCompile(`(token|expires)=[^&\s'"]+`)
 	outputDone = regexp.MustCompile(`^out_time_us=(\d+)`)
 )
 
 // HLS salva in output (MP4) un flusso con il suo audio predefinito.
 func HLS(ctx context.Context, stream source.Stream, output string, progress *Progress) error {
 	progress.Reset()
-	command := exec.CommandContext(ctx, FFmpeg,
-		"-hide_banner", "-nostdin", "-y", "-loglevel", "info", "-nostats", "-progress", "pipe:1",
-		"-user_agent", source.UserAgent, "-referer", stream.Referer, "-rw_timeout", "30000000",
-		"-i", stream.PlaylistURL, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-		"-movflags", "+faststart", "-f", "mp4", output)
+	arguments := []string{"-hide_banner", "-nostdin", "-y", "-loglevel", "info", "-nostats", "-progress", "pipe:1"}
+	network := []string{"-user_agent", source.UserAgent, "-referer", stream.Referer, "-rw_timeout", "30000000", "-i"}
+	arguments = append(append(arguments, network...), stream.PlaylistURL)
+	audio, inputs := "0:a:0?", 1
+	if stream.AudioURL != "" {
+		arguments = append(append(arguments, network...), stream.AudioURL)
+		audio, inputs = "1:a:0", 2
+	}
+	subtitles := []string{}
+	if stream.Subtitles != "" {
+		file, err := os.CreateTemp("", "sottotitoli-*.vtt")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(file.Name())
+		_, err = file.WriteString(stream.Subtitles)
+		if err = errors.Join(err, file.Close()); err != nil {
+			return err
+		}
+		arguments = append(arguments, "-f", "webvtt", "-i", file.Name())
+		subtitles = []string{"-map", fmt.Sprintf("%d:s:0", inputs), "-c:s", "mov_text", "-metadata:s:s:0", "language=ita"}
+		if stream.Language != "ita" {
+			subtitles = append(subtitles, "-disposition:s:0", "default")
+		}
+	}
+	arguments = append(arguments, "-map", "0:v:0", "-map", audio, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k")
+	arguments = append(arguments, subtitles...)
+	if stream.Language != "" {
+		arguments = append(arguments, "-metadata:s:a:0", "language="+stream.Language)
+	}
+	command := exec.CommandContext(ctx, FFmpeg, append(arguments, "-movflags", "+faststart", "-f", "mp4", output)...)
 	command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
 	command.WaitDelay = 5 * time.Second
 	stdout, err := command.StdoutPipe()
@@ -66,6 +93,7 @@ func HLS(ctx context.Context, stream source.Stream, output string, progress *Pro
 			}
 			// L'indirizzo contiene il token del flusso: non va mostrato.
 			line = strings.ReplaceAll(line, stream.PlaylistURL, "(flusso)")
+			line = secret.ReplaceAllString(line, "$1=…")
 			if last = append(last, line); len(last) > 3 {
 				last = last[1:]
 			}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/lucabravi/telegram-downloader/internal/fetch"
 	"github.com/lucabravi/telegram-downloader/internal/folders"
+	"github.com/lucabravi/telegram-downloader/internal/links"
 	"github.com/lucabravi/telegram-downloader/internal/queue"
 	"github.com/lucabravi/telegram-downloader/internal/store"
 )
@@ -110,7 +111,7 @@ func newFixture(t *testing.T, allowRoot bool) *fixture {
 	}}
 	q := queue.New(data, root, map[store.Source]queue.Source{store.Telegram: source, store.AnimeUnity: source}, 1, f.Notify)
 	ctx, cancel := context.WithCancel(context.Background())
-	f.Attach(ctx, f.chat, q)
+	f.Attach(ctx, f.chat, q, links.New(ctx, data, root, q, f.Followed))
 	var group sync.WaitGroup
 	group.Go(func() { q.Run(ctx) })
 	group.Go(f.Run)
@@ -226,23 +227,80 @@ func TestSettingsAndMissingFolder(t *testing.T) {
 	})
 }
 
+func testPlan(id, name string, keys ...string) links.Plan {
+	plan := links.Plan{ID: id, Address: "https://sito/" + id, Source: store.AnimeUnity, Name: name, Base: links.AnimeFolder}
+	for _, key := range keys {
+		e := links.Episode{Key: key, Filename: key + ".mp4"}
+		fmt.Sscanf(key, "S%dE%s", &e.Season, &e.Number)
+		plan.Episodes = append(plan.Episodes, e)
+	}
+	return plan
+}
+
 func TestSeries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t, false)
 		defer f.stop()
-		c, _ := f.data.Chat(t.Context(), 5, 1)
-		episodes := []episode{{1, "1", "uno.mp4", store.Payload{}}, {1, "2", "uno.mp4", store.Payload{}}, {2, "1", "b.mp4", store.Payload{}}}
-		f.addSeries(t.Context(), Message{ChatID: 5}, c, store.AnimeUnity, "Nome: due", episodes)
-		f.addSeries(t.Context(), Message{ChatID: 5}, c, store.AnimeUnity, "Nome: due", episodes)
+		plan := testPlan("animeunity/1", "Nome: due", "S1E1", "S1E2", "S2E1")
+		target := links.Target{ChatID: 5, Dir: "anime"}
+		f.ask(Message{ChatID: 5}, plan, target)
+		time.Sleep(4 * time.Second)
+		f.chat.mu.Lock()
+		buttons := f.chat.messages[f.chat.last].Buttons
+		f.chat.mu.Unlock()
+		if len(buttons) != 3 || buttons[1][1].Label != "Stagione 2" || len(buttons[1][1].Data) > 64 {
+			t.Fatal(buttons)
+		}
+		press := func(data string) {
+			f.HandleCallback(t.Context(), Callback{ChatID: 5, Data: data})
+			time.Sleep(6 * time.Second)
+		}
+		press(buttons[1][1].Data)
+		want(t, f.chat.all(), "answer Metto in coda…", "Episodi in coda: <b>1</b> (S02E1 – S02E1, stagioni: 1)")
+		press(buttons[0][0].Data)
+		want(t, f.chat.all(), "answer La scelta è scaduta")
+		f.queueLink(t.Context(), Message{ChatID: 5}, plan, plan.Keys(), target)
 		time.Sleep(8 * time.Second)
-		want(t, f.chat.all(), "Episodi in coda: <b>3</b> (S01E1 – S02E1, stagioni: 2)", "Già presenti o in coda: 3", "altri 2 in coda")
+		want(t, f.chat.all(), "Episodi in coda: <b>2</b> (S01E1 – S01E2, stagioni: 1)\nGià presenti o in coda: 1", "altri 2 in coda")
+		follow := ""
+		f.chat.mu.Lock()
+		for _, m := range f.chat.messages {
+			if len(m.Buttons) > 0 && strings.HasPrefix(m.Buttons[0][0].Data, "follow:") {
+				follow = m.Buttons[0][0].Data
+			}
+		}
+		f.chat.mu.Unlock()
+		press(follow)
+		want(t, f.chat.all(), "answer Serie seguita", "Seguo <b>Nome: due</b>")
+		f.receive(t, Message{ID: 9, Text: "/seguite"})
+		want(t, f.chat.all(), "<b>Serie seguite</b>\n- Nome: due")
+		press("unfollow:animeunity/1")
+		press("unfollow:animeunity/1")
+		want(t, f.chat.all(), "answer Non la seguo più", "answer Non era seguita")
 		for range 3 {
 			f.release <- nil
 			time.Sleep(time.Second)
 		}
 		time.Sleep(10 * time.Second)
 		want(t, f.chat.all(), "Riusciti: 3")
-		if strings.Count(f.chat.all(), "Download conclusi") != 1 || !f.root.Exists("anime/Nome due/Season 01/uno_2.mp4") {
+		if strings.Count(f.chat.all(), "Download conclusi") != 1 || !f.root.Exists("anime/Nome due/Season 01/S1E2.mp4") {
+			t.Fatal(f.chat.all())
+		}
+	})
+}
+
+func TestNoChat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, false)
+		defer f.stop()
+		plan := testPlan("animeunity/1", "Nome", "S1E1")
+		if _, err := f.links.Add(t.Context(), plan, plan.Keys(), links.Target{Dir: "anime"}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Second)
+		f.release <- nil
+		time.Sleep(10 * time.Second)
+		if f.chat.all() != "" {
 			t.Fatal(f.chat.all())
 		}
 	})
@@ -258,7 +316,7 @@ func TestAutoDestination(t *testing.T) {
 			if _, err := f.root.Make(path.Dir(dir), path.Base(dir)); dir != "." && err != nil {
 				t.Fatal(err)
 			}
-			if got, ok := f.typed(t.Context(), Message{ChatID: 5}, c, seriesFolder); !ok || got != want {
+			if got, ok := f.typed(t.Context(), Message{ChatID: 5}, c, links.SeriesFolder); !ok || got != want {
 				t.Errorf("%q: %q", dir, got)
 			}
 		}
@@ -266,20 +324,20 @@ func TestAutoDestination(t *testing.T) {
 		want(t, f.chat.all(), "Destinazione automatica: stato disattivato")
 		c, _ = f.data.Chat(t.Context(), 5, 3)
 		c.Dir = "anime"
-		if got, ok := f.typed(t.Context(), Message{ChatID: 5}, c, seriesFolder); !ok || got != "anime" {
+		if got, ok := f.typed(t.Context(), Message{ChatID: 5}, c, links.SeriesFolder); !ok || got != "anime" {
 			t.Error(got)
 		}
 		// Una cartella già presente non è del bot; una nuova sì, e se ne ricorda il nuovo nome.
-		if got, err := f.autoFolder(t.Context(), "series", "Mie"); got != "series/Mie" || err != nil {
+		if got, err := f.links.AutoFolder(t.Context(), "series", "Mie"); got != "series/Mie" || err != nil {
 			t.Fatal(got, err)
 		}
-		if got, err := f.autoFolder(t.Context(), "series", "Nuova?"); got != "series/Nuova" || err != nil {
+		if got, err := f.links.AutoFolder(t.Context(), "series", "Nuova?"); got != "series/Nuova" || err != nil {
 			t.Fatal(got, err)
 		}
 		if err := f.data.RenameFolder(t.Context(), "series/Nuova", "series/Altra"); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := f.autoFolder(t.Context(), "series", "Nuova?"); got != "series/Altra" || err != nil {
+		if got, err := f.links.AutoFolder(t.Context(), "series", "Nuova?"); got != "series/Altra" || err != nil {
 			t.Fatal(got, err)
 		}
 		if found, err := f.data.AutoFolders(t.Context()); len(found) != 1 || err != nil {
