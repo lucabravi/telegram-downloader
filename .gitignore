@@ -1,16 +1,10 @@
-# Folders
-.venv/
+/vendor/
+/db/
+/data/
 .idea/
-__pycache__/
-test/
-db/
-
-# Files
-.env
-.env.prod
+.vscode/
+.env*
+!.env.example
 docker-compose.yml
 docker-compose.local.yml
-bot.session
-bot.session-journal
 .DS_Store
-**/.DS_Store

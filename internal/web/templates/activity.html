@@ -1,0 +1,40 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1 class="page-title">Attività</h1>
+    <p class="page-subtitle">Download in corso e in coda.</p>
+  </div>
+  <span class="status" id="connection">Collegamento…</span>
+</header>
+
+<section class="stat-grid mb-3" aria-label="Riepilogo">
+  <div class="stat"><span class="stat-label">In corso</span><strong class="stat-value text-accent" data-metric="active">–</strong></div>
+  <div class="stat"><span class="stat-label">In coda</span><strong class="stat-value" data-metric="waiting">–</strong></div>
+  <div class="stat"><span class="stat-label">Velocità</span><strong class="stat-value" data-metric="speed">–</strong></div>
+  <div class="stat"><span class="stat-label">Riusciti in 24 ore</span><strong class="stat-value text-success" data-metric="day">–</strong></div>
+  <div class="stat"><span class="stat-label">Falliti in 24 ore</span><strong class="stat-value" data-metric="failed">–</strong></div>
+  <div class="stat"><span class="stat-label">Scaricati in 24 ore</span><strong class="stat-value" data-metric="bytes">–</strong></div>
+  <div class="stat"><span class="stat-label">Spazio libero</span><strong class="stat-value" data-metric="disk">–</strong></div>
+</section>
+
+<section aria-labelledby="links-title" id="links-section" hidden>
+  <h2 class="section-title" id="links-title">Collegamenti non riusciti</h2>
+  <div class="download-list" id="links"></div>
+</section>
+
+<section aria-labelledby="active-title">
+  <h2 class="section-title" id="active-title">In corso</h2>
+  <div class="download-list" id="active"></div>
+</section>
+
+<section aria-labelledby="waiting-title" id="waiting-section" hidden>
+  <h2 class="section-title" id="waiting-title">In coda</h2>
+  <div class="panel table-panel stacked-panel">
+    <table class="table table-hover align-middle table-stacked data-table">
+      <thead><tr><th>File</th><th>Origine</th><th>Dimensione</th><th>Aggiunto</th><th></th></tr></thead>
+      <tbody id="waiting"></tbody>
+    </table>
+  </div>
+  <p class="more" id="waiting-more" hidden></p>
+</section>
+{{end}}

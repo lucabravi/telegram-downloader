@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <title>{{.Title}}</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  {{.Head}}
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" type="module"></script>
+  <script src="/static/{{.Page}}.js" type="module"></script>
+</head>
+<body>
+<header class="app-header">
+  <div class="container app-header-inner">
+    <a class="app-brand" href="/">
+      <span class="app-brand-mark" aria-hidden="true">テ</span>
+      Telegram
+    </a>
+    <nav class="app-nav" aria-label="Navigazione principale">
+      <a href="/" {{if eq .Page "activity"}}class="active" aria-current="page"{{end}}>
+        <i class="bi bi-cloud-arrow-down" aria-hidden="true"></i>
+        <span>Attività</span>
+      </a>
+      <a href="/add" {{if eq .Page "add"}}class="active" aria-current="page"{{end}}>
+        <i class="bi bi-plus-circle" aria-hidden="true"></i>
+        <span>Aggiungi</span>
+      </a>
+      <a href="/history" {{if eq .Page "history"}}class="active" aria-current="page"{{end}}>
+        <i class="bi bi-clock-history" aria-hidden="true"></i>
+        <span>Cronologia</span>
+      </a>
+    </nav>
+    <rhapso-rail></rhapso-rail>
+    <div class="app-header-actions">
+      <button type="button" id="themeToggle" class="btn btn-soft btn-sm theme-toggle"
+              aria-label="Modalità notte" aria-pressed="false">
+        <i class="bi bi-moon-stars-fill" aria-hidden="true"></i>
+      </button>
+    </div>
+  </div>
+</header>
+<main class="container app-main">
+  <div id="alerts" aria-live="polite"></div>
+  {{template "content" .}}
+</main>
+</body>
+</html>

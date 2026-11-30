@@ -1,0 +1,36 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1 class="page-title">Cronologia</h1>
+    <p class="page-subtitle">Download conclusi, per data o per cartella.</p>
+  </div>
+  <div class="segmented" role="group" aria-label="Vista">
+    <button type="button" class="btn" data-view="list" aria-pressed="true"><i class="bi bi-list-ul" aria-hidden="true"></i> Elenco</button>
+    <button type="button" class="btn" data-view="folders" aria-pressed="false"><i class="bi bi-folder2" aria-hidden="true"></i> Cartelle</button>
+  </div>
+</header>
+
+<form class="panel filter-bar" id="filters" aria-label="Filtri">
+  <label class="field filter-search"><span>Nome</span><input class="form-control" type="search" name="q" placeholder="Cerca file o cartella" autocomplete="off"></label>
+  <label class="field"><span>Esito</span><select class="form-select" name="state">
+    <option value="">Tutti</option><option value="completed">Riusciti</option><option value="failed">Non riusciti</option><option value="stopped">Fermati</option>
+  </select></label>
+  <label class="field"><span>Origine</span><select class="form-select" name="source">
+    <option value="">Tutte</option><option value="telegram">Telegram</option><option value="animeunity">AnimeUnity</option><option value="streamingcommunity">StreamingCommunity</option>
+  </select></label>
+</form>
+
+<div class="table-toolbar" aria-live="polite"><div><strong id="total">–</strong> download</div></div>
+<div class="panel tree-panel" id="folders" hidden></div>
+<div id="list">
+<div class="panel table-panel stacked-panel">
+  <table class="table table-hover align-middle table-stacked data-table">
+    <thead><tr><th>File</th><th>Esito</th><th>Origine</th><th>Dimensione</th><th>Concluso</th><th>Durata</th><th></th></tr></thead>
+    <tbody id="history"></tbody>
+  </table>
+</div>
+<nav class="pager" id="pager" aria-label="Paginazione" hidden>
+  <button class="btn btn-soft" type="button" id="previous">Precedente</button><span id="page"></span><button class="btn btn-soft" type="button" id="next">Successiva</button>
+</nav>
+</div>
+{{end}}

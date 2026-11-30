@@ -1,0 +1,5 @@
+.git
+.env*
+db
+data
+docker-compose*
